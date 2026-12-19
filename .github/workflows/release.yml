@@ -1,0 +1,106 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Optional release tag to publish (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    name: Build & Test (Windows x86_64 Static)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & protocol tests
+        run: cargo test --locked
+
+      - name: Build release binary (CRT-static, zero runtime dependencies)
+        run: cargo build --release --locked
+
+      - name: Package Portable & Setup Installer artifacts
+        id: package
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag_name }}" -ne "") {
+            "${{ inputs.tag_name }}"
+          } else {
+            "v0.1.0"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/dsx-foss.exe" "dist/dsx-foss.exe"
+          Copy-Item "target/release/dsx-foss.exe" "dist/DSX-FOSS-$tag-Setup.exe"
+
+          # Create offline bundle zip folder template
+          New-Item -ItemType Directory -Force -Path "dist/bundle/drivers" | Out-Null
+          Copy-Item "target/release/dsx-foss.exe" "dist/bundle/dsx-foss.exe"
+          Copy-Item "target/release/dsx-foss.exe" "dist/bundle/DSX-FOSS-$tag-Setup.exe"
+          Copy-Item "README.md" "dist/bundle/README.md"
+          Copy-Item "LICENSE" "dist/bundle/LICENSE"
+          Compress-Archive -Path "dist/bundle/*" -DestinationPath "dist/DSX-FOSS-$tag-Windows-x64.zip" -Force
+
+          # Compute SHA-256 checksums for verification and WinGet manifests
+          Set-Location dist
+          $files = @("DSX-FOSS-$tag-Setup.exe", "dsx-foss.exe", "DSX-FOSS-$tag-Windows-x64.zip")
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$hash  $f"
+          }
+          $lines | Set-Content "SHA256SUMS.txt"
+          Get-Content "SHA256SUMS.txt"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Attest cryptographic build provenance (GitHub Sigstore)
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/DSX-FOSS-${{ steps.package.outputs.tag }}-Setup.exe
+            dist/dsx-foss.exe
+            dist/DSX-FOSS-${{ steps.package.outputs.tag }}-Windows-x64.zip
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSX-FOSS-${{ steps.package.outputs.tag }}-Windows-x64
+          path: |
+            dist/DSX-FOSS-${{ steps.package.outputs.tag }}-Setup.exe
+            dist/dsx-foss.exe
+            dist/DSX-FOSS-${{ steps.package.outputs.tag }}-Windows-x64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag_name != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.tag }}
+          name: "DSX-FOSS ${{ steps.package.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist/DSX-FOSS-${{ steps.package.outputs.tag }}-Setup.exe
+            dist/dsx-foss.exe
+            dist/DSX-FOSS-${{ steps.package.outputs.tag }}-Windows-x64.zip
+            dist/SHA256SUMS.txt
