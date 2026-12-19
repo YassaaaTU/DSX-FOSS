@@ -1,0 +1,125 @@
+# DSX-FOSS — DualSense Controller Manager for Windows 11
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/YassaaaTU/DSX-FOSS)
+[![Language: Pure Rust](https://img.shields.io/badge/Built%20With-Pure%20Rust-DEA584)](Cargo.toml)
+
+**DSX-FOSS** is a lightweight (~530 KB), 100% offline-capable, open-source Sony **DualSense (`054C:0CE6`)** and **DualSense Edge (`054C:0DF2`)** controller mapper and virtual gamepad emulator for Windows 10 & 11.
+
+![DSX-FOSS GUI](assets/screenshot.png)
+
+---
+
+## Why DSX-FOSS? (Motivation)
+
+Playing PC games with a Sony DualSense controller on Windows often suffers from four major frustrations:
+
+1. **Launcher & Online Dependencies:** Commercial controller utilities on Steam require the Steam client and/or an internet check just to launch, and older open-source mappers (`DS4Windows`, legacy `DualSenseX`) require heavy `.NET` runtimes and frequently break after Windows updates.
+2. **The "Double Controller / Double Input" Bug:** Games see *both* the physical USB/Bluetooth DualSense *and* the emulated Xbox 360 / DualShock 4 controller at the same time—causing menu skips, double button presses, or Player 1 being hijacked by an unmapped device.
+3. **Steam Input Hijacking:** When Steam starts before your mapper, `steam.exe` grabs the physical DualSense and blocks HidHide from cloaking it until the controller is physically unplugged and replugged.
+4. **Stick Drift & Couch Co-Op Slot Collisions:** Aging DualSense potentiometers exhibit micro-drift near center, and remote Couch Co-Op guests connecting over **Parsec** can steal XInput Slot 0 (Player 1) if the host controller briefly disconnects.
+
+**DSX-FOSS solves all of these in a single, zero-dependency ~530 KB native Rust executable:**
+- **100% Offline & Standalone:** Statically linked (`+crt-static`). No Steam, no internet requirement, no `.NET`, and no `VCRedist` needed.
+- **Zero Double-Input (Automatic HidHide Cloaking):** Talks directly to `\\.\HidHide` via kernel IOCTLs, automatically cloaking your physical DualSense and whitelisting only `dsx-foss.exe`.
+- **Automatic Steam Eviction:** If Steam is already holding an open handle to your DualSense, DSX-FOSS automatically sanitizes the HidHide whitelist and issues a soft `CfgMgr32` PnP device restart (`DICS_PROPCHANGE`)—forcing `steam.exe` to drop its handle so your controller is cloaked without unplugging the USB cable.
+- **Out-of-Process Crash Watchdog:** A dedicated lightweight watchdog (`dsx-foss.exe --watchdog <pid>`) waits on the main process kernel handle and guarantees HidHide cloaking is disabled if the app ever crashes or is killed via Task Manager.
+- **Built-In Radial Stick Anti-Drift:** True circular deadzone with smooth rescaling (`0%`, `3%`, `5% Default`, `8%`, `12%`) that eliminates potentiometer stick drift without creating axial cross-snapping.
+- **Parsec Couch Co-Op Slot Pinning:** Pins the host's virtual Xbox 360 / DS4 controller on `ViGEmBus` Slot 0 (Player 1) and explicitly filters out remote Parsec/ViGEm virtual devices (`VID_045E&PID_028E`, `VID_054C&PID_05C4`) so remote friends always land cleanly on Player 2–4.
+
+---
+
+## Features at a Glance
+
+- **Controllers Supported:** Sony DualSense (`054C:0CE6`) & DualSense Edge (`054C:0DF2`) over **USB** and **Bluetooth** (automatic Feature Report `0x05` handshake and IEEE 802.3 CRC-32 signing).
+- **Emulation Targets (`\\.\ViGEmBus`):**
+  - **Xbox 360 (`XUSB`)** — Universal compatibility across 99% of PC games, with full rumble feedback.
+  - **DualShock 4 (`DS4 v1`)** — Native PlayStation button prompts, lightbar, and touchpad click support.
+- **Adaptive Trigger Presets:** `Off (Linear)`, `Rigid / Heavy Resistance`, `Weapon Click (FPS)`, and `GameCube Click`.
+- **Self-Contained Setup & Driver Provisioning:** Checks for **Nefarius ViGEmBus** and **Nefarius HidHide** on startup and installs them automatically from a local `./drivers` folder (offline) or directly from official Nefarius GitHub releases.
+- **Automatic PS Remote Play Coexistence:** Detects `RemotePlay.exe` launching, cleanly releases `ViGEmBus` handles (including `Parsec` / `Nefarius VirtualPad Driver Service`), temporarily pauses virtual gamepad buses and uncloaks the DualSense so Sony's app doesn't crash, and restores everything automatically when PS Remote Play exits.
+- **Non-Intrusive Update Notification:** Checks GitHub Releases asynchronously on a background thread (silently skipped when offline) and lights up a button in the GUI when a newer release is available.
+
+---
+
+## Installation & Quick Start
+
+### Option 1: Shareable Installer (`DSX-FOSS-v0.1.0-Setup.exe`)
+1. Download **`DSX-FOSS-v0.1.0-Setup.exe`** from [GitHub Releases](../../releases) (or run `dsx-foss.exe --install`).
+2. Run **`DSX-FOSS-v0.1.0-Setup.exe`**. It will:
+   - Install DSX-FOSS to `%LOCALAPPDATA%\Programs\DSX-FOSS\dsx-foss.exe`.
+   - Create **Start Menu** and **Desktop** shortcuts.
+   - Register an uninstaller in **Windows Installed Apps (Add or Remove Programs)**.
+   - Verify (and offer to install) the **ViGEmBus** and **HidHide** drivers if missing.
+   - Launch DSX-FOSS automatically.
+
+### Option 2: Single-File Portable (`dsx-foss.exe`)
+1. Download **`dsx-foss.exe`** and place it in any folder.
+2. Double-click **`dsx-foss.exe`**. Settings are saved alongside the executable in `dsx-foss-config.json`.
+3. *(Optional Air-Gapped / Offline Driver Bundle)*: Place `ViGEmBus_1.22.0_x64_x86_arm64.exe` and `HidHide_1.5.230_x64.exe` inside a `./drivers/` subfolder next to `dsx-foss.exe` for 100% offline driver installation on brand-new PCs.
+
+---
+
+## Command-Line Flags
+
+| Flag | Description |
+| :--- | :--- |
+| *(none)* | Launches the DSX-FOSS Control Window and System Tray icon |
+| `--minimized` | Starts DSX-FOSS minimized directly to the Windows System Tray |
+| `--install` | Runs the interactive Setup Wizard (installs app, shortcuts, uninstaller, and missing drivers) |
+| `--install /S` | Silent unattended installation (compatible with WinGet / deployment scripts) |
+| `--uninstall` | Cleanly stops DSX-FOSS, uncloaks all controllers, and removes shortcuts & files |
+| `--install-drivers` | Checks and installs missing `ViGEmBus` and `HidHide` drivers |
+| `--remote-play-on` | Uncloaks DualSense, stops handle holders, and pauses `ViGEmBus` for PS Remote Play |
+| `--remote-play-off` | Re-enables `ViGEmBus` and restarts `Parsec` after PS Remote Play |
+| `--status` | Prints live driver and connected DualSense diagnostics to the console |
+
+---
+
+## Building from Source
+
+### Prerequisites
+- Windows 10 or Windows 11 (x64)
+- [Rust stable toolchain](https://rustup.rs/) (`cargo` + MSVC Build Tools with Windows 10/11 SDK)
+
+### Build Commands
+```powershell
+# Run all unit and driver protocol tests
+cargo test
+
+# Build optimized ~530 KB static release binary
+cargo build --release
+
+# Produce the shareable Setup executable
+Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v0.1.0-Setup.exe
+```
+
+---
+
+## Windows SmartScreen & Free Binary Trustworthiness
+
+Because DSX-FOSS is a 100% free open-source project without a paid commercial EV certificate:
+1. **GitHub Cryptographic Build Provenance:** Every release built by [`.github/workflows/release.yml`](.github/workflows/release.yml) generates a cryptographic Sigstore provenance attestation via `actions/attest-build-provenance`. Anyone can verify that a downloaded binary was compiled directly from this public repository by GitHub Actions:
+   ```powershell
+   gh attestation verify DSX-FOSS-v0.1.0-Setup.exe --owner YassaaaTU
+   ```
+2. **Free Microsoft Defender SmartScreen Reputation (Maintainers):** After publishing a new GitHub Release, submit `DSX-FOSS-vX.Y.Z-Setup.exe` and `dsx-foss.exe` through the free [Microsoft Security Intelligence File Submission Portal](https://www.microsoft.com/en-us/wdsi/filesubmission) (select *Software developer* -> *Incorrectly detected as PUA / SmartScreen*). Microsoft typically whitelists the SHA-256 hash globally within 24–48 hours at zero cost.
+
+---
+
+## Automatic Update Tracking
+
+By default, DSX-FOSS checks GitHub Releases for [`YassaaaTU/DSX-FOSS`](https://github.com/YassaaaTU/DSX-FOSS) (configured via `DEFAULT_GITHUB_REPO` in [`src/updater.rs`](src/updater.rs), or overridden via `"github_repo"` in `dsx-foss-config.json`):
+```json
+{
+  "github_repo": "YassaaaTU/DSX-FOSS"
+}
+```
+
+---
+
+## Author & License
+
+Created by **Yasir Jumaah** ([@YassaaaTU](https://github.com/YassaaaTU) / **DeceasedGhost** / **Yassaaa** / **Anabolikaaa**).
+
+Released under the [MIT License](LICENSE). Free for personal, commercial, and open-source use without restriction.
