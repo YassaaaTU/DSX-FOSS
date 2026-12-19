@@ -1,0 +1,5 @@
+/target/
+/dist/
+dsx-foss-config.json
+*.old.exe
+docs/
