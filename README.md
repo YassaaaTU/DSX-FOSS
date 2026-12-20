@@ -86,7 +86,7 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 
 ### Prerequisites
 - Windows 10 or Windows 11 (x64)
-- [Rust stable toolchain](https://rustup.rs/) (`cargo` + MSVC Build Tools with Windows 10/11 SDK)
+- [rustup](https://rustup.rs/), which installs the Rust version pinned in `rust-toolchain.toml`, and MSVC Build Tools with the Windows 10/11 SDK
 
 ### Build Commands
 ```powershell
@@ -96,7 +96,8 @@ cargo test
 # Build optimized ~575 KB static release binary
 cargo build --release
 
-# Produce the shareable Setup executable
+# Produce the shareable Setup executable (the remap keeps your user folder's path out of it)
+cargo build --release --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$env:USERPROFILE=~']"
 Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v1.0.0-Setup.exe
 ```
 
