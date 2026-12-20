@@ -49,8 +49,21 @@ jobs:
       - name: Run unit & protocol tests
         run: cargo test --locked
 
+      # Panic messages embed source file paths. Remapping the runner's home folder (Cargo registry and
+      # Rust sources) to ~ keeps build-machine paths out of the binary; --config adds the flag to the
+      # rustflags in .cargo/config.toml.
       - name: Build release binary (CRT-static, zero runtime dependencies)
-        run: cargo build --release --locked
+        run: cargo build --release --locked --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$env:USERPROFILE=~']"
+
+      - name: Check the binary for build-machine paths
+        run: |
+          $exe = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("target/release/dsx-foss.exe"))
+          foreach ($dir in $env:USERPROFILE, $env:CARGO_HOME, $env:RUSTUP_HOME, $env:GITHUB_WORKSPACE) {
+            if ($dir -and $exe.Contains($dir, [StringComparison]::OrdinalIgnoreCase)) {
+              Write-Output "::error::dsx-foss.exe contains the build path $dir."
+              exit 1
+            }
+          }
 
       - name: Package portable, installer and offline bundle
         env:
