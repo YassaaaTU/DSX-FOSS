@@ -16,9 +16,26 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history, to check that the tag is on main
 
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
+
+      - name: Verify the tag matches Cargo.toml and is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          if ($env:TAG -ne "v$version") {
+            Write-Output "::error::Tag $env:TAG doesn't match the version in Cargo.toml ($version)."
+            exit 1
+          }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::Tag $env:TAG isn't on main."
+            exit 1
+          }
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -32,8 +49,10 @@ jobs:
       - name: Package Portable & Setup Installer artifacts
         id: package
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/release/dsx-foss.exe" "dist/dsx-foss.exe"
           Copy-Item "target/release/dsx-foss.exe" "dist/DSX-FOSS-$tag-Setup.exe"
