@@ -58,6 +58,8 @@ pub struct DualSenseState {
     pub ps: bool,
     pub touchpad_click: bool,
     pub mute: bool,
+    /// Every face/shoulder/system button as one bit field (no D-pad), for cheap idle checks.
+    pub buttons: u32,
 
     pub gyro_pitch: i16,
     pub gyro_yaw: i16,
@@ -105,6 +107,7 @@ impl Default for DualSenseState {
             ps: false,
             touchpad_click: false,
             mute: false,
+            buttons: 0,
             gyro_pitch: 0,
             gyro_yaw: 0,
             gyro_roll: 0,
@@ -176,6 +179,22 @@ impl DualSenseState {
         self.ps = b2 & 0x01 != 0;
         self.touchpad_click = b2 & 0x02 != 0;
         self.mute = b2 & 0x04 != 0;
+        self.buttons = (b0 >> 4) as u32 | (b1 as u32) << 4 | ((b2 & 0x07) as u32) << 12;
+    }
+
+    /// Nobody is touching the controller: no buttons, sticks resting, triggers and touchpad released.
+    /// Generous stick margins so a drifting stick still counts as resting.
+    pub fn is_idle(&self) -> bool {
+        let resting = |v: u8| v.abs_diff(0x80) <= 40;
+        self.buttons == 0
+            && self.dpad_hat == 8
+            && self.l2 < 30
+            && self.r2 < 30
+            && resting(self.lx)
+            && resting(self.ly)
+            && resting(self.rx)
+            && resting(self.ry)
+            && !self.touch_1.active
     }
 
     /// Bluetooth compatibility report payload: sticks, 3 button bytes (last one carries a 6-bit
@@ -300,6 +319,39 @@ impl TriggerPreset {
             TriggerPreset::WeaponClick => [0x02, 45, 130, 220, 0, 0, 0, 0, 0, 0, 0],
             TriggerPreset::GameCubeClick => [0x02, 145, 215, 255, 0, 0, 0, 0, 0, 0, 0],
         }
+    }
+}
+
+/// Lightbar setting. A game's own color (DualShock 4 mode) overrides the color presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lightbar {
+    Blue,
+    Red,
+    Green,
+    Purple,
+    Orange,
+    White,
+    Battery,
+    Off,
+}
+
+impl Lightbar {
+    pub fn rgb(self, game: Option<(u8, u8, u8)>, battery_percent: u8) -> (u8, u8, u8) {
+        let preset = match self {
+            Lightbar::Off => return (0, 0, 0),
+            // Red at empty, green at full.
+            Lightbar::Battery => {
+                let p = battery_percent.min(100) as u16;
+                return ((2 * (100 - p)).min(200) as u8, (2 * p).min(200) as u8, 0);
+            }
+            Lightbar::Blue => (0, 70, 200),
+            Lightbar::Red => (200, 0, 0),
+            Lightbar::Green => (0, 180, 40),
+            Lightbar::Purple => (120, 0, 200),
+            Lightbar::Orange => (220, 80, 0),
+            Lightbar::White => (150, 150, 150),
+        };
+        game.unwrap_or(preset)
     }
 }
 
@@ -502,5 +554,26 @@ mod tests {
         assert_eq!(compute_seeded_crc32(0xA2, &bt[..74]).to_le_bytes(), bt[74..78]);
         assert_eq!(player_leds_for_slot(0), 0b00100);
         assert_eq!(player_leds_for_slot(9), 0b11111);
+    }
+
+    #[test]
+    fn test_idle_detection_and_lightbar() {
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        usb[1..5].copy_from_slice(&[0x80, 0x7A, 0x9C, 0x80]); // slightly drifting sticks
+        usb[8] = 0x08; // neutral hat
+        usb[33] = 0x80; // touch 1 inactive
+        let s = DualSenseState::parse_report(&usb, TransportType::Usb).unwrap();
+        assert!(s.is_idle());
+        usb[10] = 0x04; // mute button
+        assert!(!DualSenseState::parse_report(&usb, TransportType::Usb).unwrap().is_idle());
+        usb[10] = 0;
+        usb[3] = 0xF0; // right stick pushed
+        assert!(!DualSenseState::parse_report(&usb, TransportType::Usb).unwrap().is_idle());
+
+        assert_eq!(Lightbar::Off.rgb(Some((1, 2, 3)), 50), (0, 0, 0));
+        assert_eq!(Lightbar::Red.rgb(Some((1, 2, 3)), 50), (1, 2, 3));
+        assert_eq!(Lightbar::Battery.rgb(None, 100), (0, 200, 0));
+        assert_eq!(Lightbar::Battery.rgb(None, 5), (190, 10, 0));
     }
 }
