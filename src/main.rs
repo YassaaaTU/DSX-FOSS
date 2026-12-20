@@ -103,14 +103,18 @@ fn main() {
 
     watchdog::spawn_crash_watchdog();
     let shared = SharedControllerState::new();
-    let worker = spawn_controller_worker(shared.clone());
+    // Debug builds can run the window alone (`DSX_NO_WORKER=1`), leaving controllers and drivers untouched.
+    let ui_only = cfg!(debug_assertions) && std::env::var_os("DSX_NO_WORKER").is_some();
+    let worker = (!ui_only).then(|| spawn_controller_worker(shared.clone()));
     updater::spawn_background_update_check(shared.clone());
 
     tray::run_gui_and_tray_loop(shared.clone(), has("--minimized"));
 
     // The worker unplugs the virtual pad and releases HidHide before it returns.
     shared.shutdown();
-    let _ = worker.join();
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
 }
 
 /// Holds the single-instance mutex for the life of the process. `None` if another instance runs;
