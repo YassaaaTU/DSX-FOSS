@@ -93,7 +93,7 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 # Run all unit and driver protocol tests
 cargo test
 
-# Build optimized ~530 KB static release binary
+# Build optimized ~575 KB static release binary
 cargo build --release
 
 # Produce the shareable Setup executable
@@ -104,10 +104,10 @@ Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v0.1.0-Setup.exe
 
 ## Windows SmartScreen & Free Binary Trustworthiness
 
-Because DSX-FOSS is a 100% free open-source project without a paid commercial EV certificate:
-1. **GitHub Cryptographic Build Provenance:** Every release built by [`.github/workflows/release.yml`](.github/workflows/release.yml) generates a cryptographic Sigstore provenance attestation via `actions/attest-build-provenance`. Anyone can verify that a downloaded binary was compiled directly from this public repository by GitHub Actions:
+DSX-FOSS isn't code-signed, so SmartScreen may warn about a new release until it builds reputation:
+1. **GitHub Cryptographic Build Provenance:** Every release is built from its tag by [`.github/workflows/release.yml`](.github/workflows/release.yml), which publishes a `SHA256SUMS.txt` and a Sigstore-signed provenance attestation for every file. Anyone can verify that a download was built from this repository by GitHub Actions:
    ```powershell
-   gh attestation verify DSX-FOSS-v0.1.0-Setup.exe --owner YassaaaTU
+   gh attestation verify DSX-FOSS-v0.1.0-Setup.exe --repo YassaaaTU/DSX-FOSS
    ```
 2. **Free Microsoft Defender SmartScreen Reputation (Maintainers):** After publishing a new GitHub Release, submit `DSX-FOSS-vX.Y.Z-Setup.exe` and `dsx-foss.exe` through the free [Microsoft Security Intelligence File Submission Portal](https://www.microsoft.com/en-us/wdsi/filesubmission) (select *Software developer* -> *Incorrectly detected as PUA / SmartScreen*). Microsoft typically whitelists the SHA-256 hash globally within 24–48 hours at zero cost.
 
