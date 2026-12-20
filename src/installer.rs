@@ -23,7 +23,7 @@ const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Unins
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APP_NAME: &str = "DSX-FOSS";
 
-/// `--install`, `/S`, or an executable named like `DSX-FOSS-v0.1.0-Setup.exe`.
+/// `--install`, `/S`, or an executable named like `DSX-FOSS-v1.0.0-Setup.exe`.
 pub fn is_invoked_as_installer(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--install" || a == "/S") {
         return true;

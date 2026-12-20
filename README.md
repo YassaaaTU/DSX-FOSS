@@ -49,9 +49,9 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 
 ## Installation & Quick Start
 
-### Option 1: Shareable Installer (`DSX-FOSS-v0.1.0-Setup.exe`)
-1. Download **`DSX-FOSS-v0.1.0-Setup.exe`** from [GitHub Releases](../../releases) (or run `dsx-foss.exe --install`).
-2. Run **`DSX-FOSS-v0.1.0-Setup.exe`**. It will:
+### Option 1: Shareable Installer (`DSX-FOSS-v1.0.0-Setup.exe`)
+1. Download **`DSX-FOSS-v1.0.0-Setup.exe`** from [GitHub Releases](../../releases) (or run `dsx-foss.exe --install`).
+2. Run **`DSX-FOSS-v1.0.0-Setup.exe`**. It will:
    - Install DSX-FOSS to `%LOCALAPPDATA%\Programs\DSX-FOSS\dsx-foss.exe`.
    - Create **Start Menu** and **Desktop** shortcuts.
    - Register an uninstaller in **Windows Installed Apps (Add or Remove Programs)**.
@@ -97,7 +97,7 @@ cargo test
 cargo build --release
 
 # Produce the shareable Setup executable
-Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v0.1.0-Setup.exe
+Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v1.0.0-Setup.exe
 ```
 
 ---
@@ -107,7 +107,7 @@ Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v0.1.0-Setup.exe
 DSX-FOSS isn't code-signed, so SmartScreen may warn about a new release until it builds reputation:
 1. **GitHub Cryptographic Build Provenance:** Every release is built from its tag by [`.github/workflows/release.yml`](.github/workflows/release.yml), which publishes a `SHA256SUMS.txt` and a Sigstore-signed provenance attestation for every file. Anyone can verify that a download was built from this repository by GitHub Actions:
    ```powershell
-   gh attestation verify DSX-FOSS-v0.1.0-Setup.exe --repo YassaaaTU/DSX-FOSS
+   gh attestation verify DSX-FOSS-v1.0.0-Setup.exe --repo YassaaaTU/DSX-FOSS
    ```
 2. **Free Microsoft Defender SmartScreen Reputation (Maintainers):** After publishing a new GitHub Release, submit `DSX-FOSS-vX.Y.Z-Setup.exe` and `dsx-foss.exe` through the free [Microsoft Security Intelligence File Submission Portal](https://www.microsoft.com/en-us/wdsi/filesubmission) (select *Software developer* -> *Incorrectly detected as PUA / SmartScreen*). Microsoft typically whitelists the SHA-256 hash globally within 24–48 hours at zero cost.
 
