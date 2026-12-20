@@ -4,7 +4,7 @@
 [![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/YassaaaTU/DSX-FOSS)
 [![Language: Pure Rust](https://img.shields.io/badge/Built%20With-Pure%20Rust-DEA584)](Cargo.toml)
 
-**DSX-FOSS** is a lightweight (~600 KB, ~2 MB of private memory while running), 100% offline-capable, open-source Sony **DualSense (`054C:0CE6`)** and **DualSense Edge (`054C:0DF2`)** controller mapper and virtual gamepad emulator for Windows 10 & 11.
+**DSX-FOSS** is a lightweight (~575 KB, ~2 MB of private memory while running), 100% offline-capable, open-source Sony **DualSense (`054C:0CE6`)** and **DualSense Edge (`054C:0DF2`)** controller mapper and virtual gamepad emulator for Windows 10 & 11.
 
 ![DSX-FOSS GUI](assets/screenshot.png)
 
@@ -19,7 +19,7 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 3. **Steam Input Hijacking:** When Steam starts before your mapper, `steam.exe` grabs the physical DualSense and blocks HidHide from cloaking it until the controller is physically unplugged and replugged.
 4. **Stick Drift & Couch Co-Op Slot Collisions:** Aging DualSense potentiometers exhibit micro-drift near center, and remote Couch Co-Op guests connecting over **Parsec** can steal XInput Slot 0 (Player 1) if the host controller briefly disconnects.
 
-**DSX-FOSS solves all of these in a single, zero-dependency ~600 KB native Rust executable:**
+**DSX-FOSS solves all of these in a single, zero-dependency ~575 KB native Rust executable:**
 - **100% Offline & Standalone:** Statically linked (`+crt-static`). No Steam, no internet requirement, no `.NET`, and no `VCRedist` needed.
 - **Zero Double-Input (Automatic HidHide Cloaking):** Talks directly to `\\.\HidHide` via kernel IOCTLs, automatically cloaking your physical DualSense and whitelisting only `dsx-foss.exe`.
 - **Automatic Steam Eviction:** If Steam is already holding an open handle to your DualSense, DSX-FOSS automatically sanitizes the HidHide whitelist and issues a soft `CfgMgr32` PnP device restart (`DICS_PROPCHANGE`)—forcing `steam.exe` to drop its handle so your controller is cloaked without unplugging the USB cable.
@@ -36,9 +36,13 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
   - **Xbox 360 (`XUSB`)** — Universal compatibility across 99% of PC games, with full rumble feedback.
   - **DualShock 4 (`DS4 v1`)** — Native PlayStation button prompts, lightbar, and touchpad click support.
 - **Adaptive Trigger Presets:** `Off (Linear)`, `Rigid / Heavy Resistance`, `Weapon Click (FPS)`, and `GameCube Click`.
+- **Bluetooth Power Control:** Turn a Bluetooth DualSense off from the window, the tray menu, or by holding **PS + Options** for 2 seconds, without turning off the PC's Bluetooth. Optionally turns the controller off after 5–60 minutes without input.
+- **Rumble & Lightbar:** Rumble strength (Off–100%) and lightbar color presets, a battery-level color, or off. In DualShock 4 mode, games can still set their own lightbar color.
+- **Low Battery Notification:** A Windows notification when a wireless controller drops to 15% (respects Do Not Disturb).
 - **Self-Contained Setup & Driver Provisioning:** Checks for **Nefarius ViGEmBus** and **Nefarius HidHide** on startup and installs them automatically from a local `./drivers` folder (offline) or directly from official Nefarius GitHub releases. Installers must carry a valid Nefarius Authenticode signature or they are refused.
 - **Automatic PS Remote Play Coexistence:** Detects `RemotePlay.exe` launching, cleanly releases `ViGEmBus` handles (including `Parsec` / `Nefarius VirtualPad Driver Service`), temporarily pauses virtual gamepad buses and uncloaks the DualSense so Sony's app doesn't crash, and restores everything automatically when PS Remote Play exits.
 - **Non-Intrusive Update Notification:** Checks GitHub Releases once, a few seconds after launch, from a short-lived helper process (silently skipped when offline), and lights up a button in the GUI when a newer release is available.
+- **Native Windows 11 Look:** Plain Win32 (no web view, no GPU framework), following the system light/dark mode, accent color and high-contrast themes live, with full keyboard navigation. Minimizing sends the window to the tray.
 - **Start with Windows (no UAC prompt):** Autostart is a Task Scheduler sign-in task with highest privileges, so the elevated app starts silently in the tray instead of prompting at every sign-in.
 
 ---
