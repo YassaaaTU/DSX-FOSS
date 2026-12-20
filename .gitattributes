@@ -1,0 +1,2 @@
+# Store text with LF line endings; Git checks files out with the platform's line endings.
+* text=auto
