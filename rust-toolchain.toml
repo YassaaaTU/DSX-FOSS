@@ -1,0 +1,7 @@
+# The compiler for CI, release and local builds, so a tag always builds with the toolchain it was
+# tested with. Bump it deliberately, with a full test run.
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+# clippy for the CI lint; rustfmt and rust-src for editors (rust-analyzer).
+components = ["clippy", "rustfmt", "rust-src"]

@@ -6,6 +6,11 @@ updates:
       interval: "monthly"
     open-pull-requests-limit: 3
 
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
