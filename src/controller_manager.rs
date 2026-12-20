@@ -5,7 +5,8 @@
 //! event (device change, settings change, tray command) while idle. It never busy-waits.
 
 use crate::dualsense::{
-    player_leds_for_slot, BatteryStatus, DualSenseOutputState, DualSenseState, TransportType, TriggerPreset,
+    player_leds_for_slot, BatteryStatus, DualSenseOutputState, DualSenseState, Lightbar, TransportType,
+    TriggerPreset,
 };
 use crate::hidhide::HidHideClient;
 use crate::pnp::{self, DiscoveredDualSense, HidDevice};
@@ -37,6 +38,10 @@ const READ_WAIT: Duration = Duration::from_millis(100);
 /// A connected DualSense streams at ~250 Hz; this much silence means it was switched off.
 const SILENCE_TIMEOUT: Duration = Duration::from_millis(1200);
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
+/// Holding PS + Options this long turns a Bluetooth controller off.
+const OFF_COMBO_HOLD: Duration = Duration::from_secs(2);
+/// Battery level (in the controller's 10 % steps) that triggers the low-battery notice.
+const LOW_BATTERY_PERCENT: u8 = 15;
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -52,6 +57,14 @@ pub struct AppConfig {
     pub deadzone: f32,
     pub github_repo: String,
     pub auto_pause_for_remote_play: bool,
+    /// Rumble strength, 0-100 %.
+    pub rumble_percent: u8,
+    pub lightbar: Lightbar,
+    /// Turn a Bluetooth controller off after this many minutes without input (0 = never).
+    pub idle_off_minutes: u16,
+    /// Holding PS + Options for 2 s turns a Bluetooth controller off.
+    pub ps_options_off: bool,
+    pub low_battery_alert: bool,
 }
 
 impl Default for AppConfig {
@@ -64,6 +77,11 @@ impl Default for AppConfig {
             deadzone: 0.05,
             github_repo: DEFAULT_GITHUB_REPO.to_string(),
             auto_pause_for_remote_play: true,
+            rumble_percent: 100,
+            lightbar: Lightbar::Blue,
+            idle_off_minutes: 0,
+            ps_options_off: true,
+            low_battery_alert: true,
         }
     }
 }
@@ -85,6 +103,8 @@ impl AppConfig {
 
     fn sanitized(mut self) -> Self {
         self.deadzone = if self.deadzone.is_finite() { self.deadzone.clamp(0.0, 0.5) } else { 0.05 };
+        self.rumble_percent = self.rumble_percent.min(100);
+        self.idle_off_minutes = self.idle_off_minutes.min(24 * 60);
         self
     }
 
@@ -102,9 +122,17 @@ impl AppConfig {
 // State shared between the worker and the UI
 // ---------------------------------------------------------------------------------------------
 
+/// The controller being streamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadInfo {
+    pub edge: bool,
+    pub transport: TransportType,
+    pub battery: Option<(u8, BatteryStatus)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeStatus {
-    pub connected: bool,
+    pub pad: Option<PadInfo>,
     pub hidhide_active: bool,
     pub vigem_slot: Option<u32>,
     pub remote_play_mode_active: bool,
@@ -114,13 +142,21 @@ pub struct RuntimeStatus {
 impl Default for RuntimeStatus {
     fn default() -> Self {
         Self {
-            connected: false,
+            pad: None,
             hidhide_active: false,
             vigem_slot: None,
             remote_play_mode_active: false,
             status_text: "Starting...".into(),
         }
     }
+}
+
+/// A one-off message for the user, shown as a Windows notification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub title: String,
+    pub text: String,
+    pub warning: bool,
 }
 
 /// Poison-tolerant lock: a panic elsewhere must never take the UI or the worker down with it.
@@ -134,10 +170,12 @@ pub struct SharedControllerState {
     evict_bounce: AtomicBool,
     remote_play_manual: AtomicBool,
     devices_changed: AtomicBool,
+    disconnect: AtomicBool,
     config_gen: AtomicU32,
     config: Mutex<AppConfig>,
     status: Mutex<RuntimeStatus>,
     update_info: Mutex<UpdateInfo>,
+    notice: Mutex<Option<Notice>>,
     /// Auto-reset event that cuts the worker's idle wait short.
     wake: Event,
 }
@@ -150,10 +188,12 @@ impl SharedControllerState {
             evict_bounce: AtomicBool::new(false),
             remote_play_manual: AtomicBool::new(false),
             devices_changed: AtomicBool::new(false),
+            disconnect: AtomicBool::new(false),
             config_gen: AtomicU32::new(0),
             config: Mutex::new(AppConfig::load()),
             status: Mutex::new(RuntimeStatus::default()),
             update_info: Mutex::new(UpdateInfo::default()),
+            notice: Mutex::new(None),
             wake: Event::new(false).expect("CreateEventW failed"),
         })
     }
@@ -179,6 +219,12 @@ impl SharedControllerState {
 
     pub fn notify_devices_changed(&self) {
         self.devices_changed.store(true, Relaxed);
+        self.wake.set();
+    }
+
+    /// Turns the connected Bluetooth controller off (drops its link).
+    pub fn request_disconnect(&self) {
+        self.disconnect.store(true, Relaxed);
         self.wake.set();
     }
 
@@ -230,6 +276,15 @@ impl SharedControllerState {
 
     pub fn set_update_info(&self, info: UpdateInfo) {
         *lock(&self.update_info) = info;
+        crate::tray::notify_ui();
+    }
+
+    pub fn take_notice(&self) -> Option<Notice> {
+        lock(&self.notice).take()
+    }
+
+    fn post_notice(&self, title: &str, text: String, warning: bool) {
+        *lock(&self.notice) = Some(Notice { title: title.into(), text, warning });
         crate::tray::notify_ui();
     }
 }
@@ -418,9 +473,9 @@ impl Worker {
         self.shared.wake.wait(timeout);
     }
 
-    fn publish(&self, connected: bool, slot: Option<u32>, rp: bool, text: String) {
+    fn publish(&self, pad: Option<PadInfo>, slot: Option<u32>, rp: bool, text: String) {
         self.shared.publish_status(RuntimeStatus {
-            connected,
+            pad,
             hidhide_active: self.cloak.active,
             vigem_slot: slot,
             remote_play_mode_active: rp,
@@ -475,7 +530,7 @@ impl Worker {
             (None, None, Some(_)) => "Waiting for DualSense (holding virtual pad)...".into(),
             (None, None, None) => "Waiting for DualSense controller...".into(),
         };
-        self.publish(false, slot, false, text);
+        self.publish(None, slot, false, text);
 
         let timeout = match (&self.error, &self.pad) {
             (Some(_), _) => RETRY_BACKOFF,
@@ -488,7 +543,7 @@ impl Worker {
     fn remote_play_mode(&mut self) {
         self.pad = None;
         self.cloak.release();
-        self.publish(false, None, true, "Pausing ViGEmBus for PS Remote Play...".into());
+        self.publish(None, None, true, "Pausing ViGEmBus for PS Remote Play...".into());
 
         let suspension = remote_play::suspend_virtual_gamepads_for_remote_play();
         let text = if suspension.reboot_required {
@@ -496,7 +551,7 @@ impl Worker {
         } else {
             "PS Remote Play mode active (ViGEmBus paused, DualSense free)"
         };
-        self.publish(false, None, true, text.into());
+        self.publish(None, None, true, text.into());
 
         while self.shared.is_running() {
             self.wait(REMOTE_PLAY_POLL);
@@ -506,7 +561,7 @@ impl Worker {
             }
         }
 
-        self.publish(false, None, false, "Resuming PC mode (re-enabling ViGEmBus)...".into());
+        self.publish(None, None, false, "Resuming PC mode (re-enabling ViGEmBus)...".into());
         remote_play::restore_virtual_gamepads(&suspension);
         self.disconnected_since = None;
     }
@@ -520,9 +575,12 @@ impl Worker {
             return SessionEnd::Stopped;
         };
         self.disconnected_since = None;
+        // A turn-off request made before this controller connected is stale.
+        self.shared.disconnect.store(false, Relaxed);
 
         let transport = dev.transport_hint;
-        let native_input = if transport == TransportType::Usb { 64 } else { 78 };
+        let bluetooth = transport == TransportType::Bluetooth;
+        let native_input = if bluetooth { 78 } else { 64 };
         let mut input = vec![0u8; if hid.input_len > 0 { hid.input_len } else { native_input }];
 
         let mut output = DualSenseOutputState {
@@ -534,10 +592,17 @@ impl Worker {
         if let Some(s) = slot {
             output.player_leds = player_leds_for_slot(s);
         }
+        let mut info = PadInfo { edge: dev.is_edge, transport, battery: None };
+        // What the game asked for, before the user's rumble / lightbar settings are applied.
+        let mut game_rumble = (0u8, 0u8);
+        let mut game_rgb = None;
+        apply_feedback(&mut output, &self.cfg, game_rumble, game_rgb, 100);
         let mut dirty = true;
         let mut prev_mute = false;
-        let mut battery: Option<(u8, BatteryStatus)> = None;
-        let min_output_gap = Duration::from_millis(if transport == TransportType::Usb { 8 } else { 16 });
+        let mut low_battery_noticed = false;
+        let mut last_active = Instant::now();
+        let mut combo_since: Option<Instant> = None;
+        let min_output_gap = Duration::from_millis(if bluetooth { 16 } else { 8 });
         let mut last_output: Option<Instant> = None;
         let mut last_input = Instant::now();
         let mut next_status = Instant::now();
@@ -553,27 +618,60 @@ impl Worker {
                 {
                     break SessionEnd::Stopped;
                 }
-                if old.trigger_preset != self.cfg.trigger_preset {
-                    output.left_trigger = self.cfg.trigger_preset;
-                    output.right_trigger = self.cfg.trigger_preset;
-                    dirty = true;
-                }
+                output.left_trigger = self.cfg.trigger_preset;
+                output.right_trigger = self.cfg.trigger_preset;
+                let percent = info.battery.map_or(100, |b| b.0);
+                apply_feedback(&mut output, &self.cfg, game_rumble, game_rgb, percent);
+                dirty = true;
             }
             // A new DualSense node (second pad, or this pad's other transport) must be hidden at once.
             if self.shared.devices_changed.swap(false, Relaxed) && self.cfg.auto_cloak_hidhide {
                 self.cloak.engage();
             }
 
+            let mut turn_off = self.shared.disconnect.swap(false, Relaxed).then_some(TurnOff::Requested);
             match read_report(hid, &read_event, &mut input, READ_WAIT) {
                 Read::Data(n) => {
-                    if let Ok(state) = DualSenseState::parse_report(&input[..n], transport) {
-                        last_input = Instant::now();
+                    if let Ok(mut state) = DualSenseState::parse_report(&input[..n], transport) {
+                        let now = Instant::now();
+                        last_input = now;
+                        if !state.is_idle() {
+                            last_active = now;
+                        }
                         if state.mute && !prev_mute {
                             output.mic_mute_led ^= 1;
                             dirty = true;
                         }
                         prev_mute = state.mute;
-                        battery = Some((state.battery_percent, state.battery_status));
+
+                        let battery = Some((state.battery_percent, state.battery_status));
+                        if battery != info.battery {
+                            info.battery = battery;
+                            dirty |= apply_feedback(&mut output, &self.cfg, game_rumble, game_rgb, state.battery_percent);
+                            if self.cfg.low_battery_alert
+                                && !low_battery_noticed
+                                && state.battery_status == BatteryStatus::Discharging
+                                && state.battery_percent <= LOW_BATTERY_PERCENT
+                            {
+                                low_battery_noticed = true;
+                                self.shared.post_notice(
+                                    "DualSense battery low",
+                                    format!("{}% left. Charge the controller soon.", state.battery_percent),
+                                    true,
+                                );
+                            }
+                        }
+
+                        // Hold PS + Options to turn a Bluetooth pad off. PS is held back from the game
+                        // while Options is down, so the combo doesn't also open Steam or Game Bar.
+                        if bluetooth && self.cfg.ps_options_off && state.options {
+                            if state.ps && combo_since.get_or_insert(now).elapsed() >= OFF_COMBO_HOLD {
+                                turn_off = Some(TurnOff::Combo);
+                            }
+                            state.ps = false;
+                        } else {
+                            combo_since = None;
+                        }
                         let _ = pad.update_from_dualsense(&state, self.cfg.deadzone);
                     }
                 }
@@ -583,21 +681,27 @@ impl Worker {
             if last_input.elapsed() >= SILENCE_TIMEOUT {
                 break SessionEnd::Lost;
             }
+            let idle_limit = Duration::from_secs(self.cfg.idle_off_minutes as u64 * 60);
+            if bluetooth && !idle_limit.is_zero() && last_active.elapsed() >= idle_limit {
+                turn_off = Some(TurnOff::Idle);
+            }
+            if let Some(reason) = turn_off {
+                if self.turn_off(dev, reason, &mut writer, &mut output) {
+                    break SessionEnd::Stopped;
+                }
+                last_active = Instant::now(); // don't retry a failed idle turn-off in a loop
+                combo_since = None;
+            }
 
             // Rumble / lightbar requests from the game. Bounded so a flood can't starve input.
             for _ in 0..8 {
                 let Some(fb) = pad.poll_feedback() else { break };
-                if (output.left_rumble, output.right_rumble) != (fb.large_motor, fb.small_motor) {
-                    output.left_rumble = fb.large_motor;
-                    output.right_rumble = fb.small_motor;
-                    dirty = true;
-                }
+                game_rumble = (fb.large_motor, fb.small_motor);
                 if let Some(rgb) = fb.led_or_lightbar.filter(|&c| c != (0, 0, 0)) {
-                    if (output.lightbar_r, output.lightbar_g, output.lightbar_b) != rgb {
-                        (output.lightbar_r, output.lightbar_g, output.lightbar_b) = rgb;
-                        dirty = true;
-                    }
+                    game_rgb = Some(rgb);
                 }
+                let percent = info.battery.map_or(100, |b| b.0);
+                dirty |= apply_feedback(&mut output, &self.cfg, game_rumble, game_rgb, percent);
             }
 
             let now = Instant::now();
@@ -615,7 +719,7 @@ impl Worker {
                     output.player_leds = slot.map_or(DualSenseOutputState::default().player_leds, player_leds_for_slot);
                     dirty = true;
                 }
-                self.publish(true, slot, false, connected_text(dev, slot, self.cloak.active, battery));
+                self.publish(Some(info), slot, false, connected_text(&info, slot, self.cloak.active));
             }
 
             if now >= next_rp_check {
@@ -626,32 +730,97 @@ impl Worker {
             }
         };
 
-        // Leave the controller quiet: no endless rumble, no stiff triggers.
-        output.left_rumble = 0;
-        output.right_rumble = 0;
-        output.left_trigger = TriggerPreset::Off;
-        output.right_trigger = TriggerPreset::Off;
+        quiet(&mut output);
         writer.send(&output);
 
         self.pad = Some(pad);
         end
     }
+
+    /// Drops a Bluetooth controller's link, which switches it off. Returns `true` on success.
+    fn turn_off(
+        &self,
+        dev: &DiscoveredDualSense,
+        reason: TurnOff,
+        writer: &mut OutputWriter,
+        output: &mut DualSenseOutputState,
+    ) -> bool {
+        const FAILED: &str = "Couldn't turn the controller off";
+        if dev.transport_hint != TransportType::Bluetooth {
+            if reason == TurnOff::Requested {
+                self.shared.post_notice(FAILED, "It is connected by USB. Unplug the cable instead.".into(), false);
+            }
+            return false;
+        }
+        let Some(address) = pnp::bluetooth_address(&dev.parent_instance_id) else {
+            self.shared.post_notice(FAILED, "Windows didn't report its Bluetooth address.".into(), true);
+            return false;
+        };
+        quiet(output);
+        writer.send(output);
+        match pnp::disconnect_bluetooth(address) {
+            Ok(()) => {
+                if reason == TurnOff::Idle {
+                    let minutes = self.cfg.idle_off_minutes;
+                    self.shared.post_notice(
+                        "DualSense turned off",
+                        format!("It was idle for {minutes} minutes. Press PS to turn it back on."),
+                        false,
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                self.shared.post_notice(FAILED, format!("{e}. Try turning Bluetooth off and on."), true);
+                false
+            }
+        }
+    }
 }
 
-fn connected_text(
-    dev: &DiscoveredDualSense,
-    slot: Option<u32>,
-    cloaked: bool,
-    battery: Option<(u8, BatteryStatus)>,
-) -> String {
-    let model = if dev.is_edge { "DualSense Edge" } else { "DualSense" };
-    let link = match dev.transport_hint {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnOff {
+    Requested,
+    Combo,
+    Idle,
+}
+
+/// Leaves the controller quiet: no endless rumble, no stiff triggers.
+fn quiet(output: &mut DualSenseOutputState) {
+    output.left_rumble = 0;
+    output.right_rumble = 0;
+    output.left_trigger = TriggerPreset::Off;
+    output.right_trigger = TriggerPreset::Off;
+}
+
+/// Applies the user's rumble strength and lightbar setting to what the game asked for.
+/// Returns `true` if the output changed.
+fn apply_feedback(
+    out: &mut DualSenseOutputState,
+    cfg: &AppConfig,
+    rumble: (u8, u8),
+    game_rgb: Option<(u8, u8, u8)>,
+    battery_percent: u8,
+) -> bool {
+    let scale = |v: u8| (v as u16 * cfg.rumble_percent.min(100) as u16 / 100) as u8;
+    let next = (scale(rumble.0), scale(rumble.1), cfg.lightbar.rgb(game_rgb, battery_percent));
+    let cur = (out.left_rumble, out.right_rumble, (out.lightbar_r, out.lightbar_g, out.lightbar_b));
+    if next == cur {
+        return false;
+    }
+    (out.left_rumble, out.right_rumble, (out.lightbar_r, out.lightbar_g, out.lightbar_b)) = next;
+    true
+}
+
+fn connected_text(pad: &PadInfo, slot: Option<u32>, cloaked: bool) -> String {
+    let model = if pad.edge { "DualSense Edge" } else { "DualSense" };
+    let link = match pad.transport {
         TransportType::Usb => "USB",
         TransportType::Bluetooth => "Bluetooth",
     };
     let cloak = if cloaked { "Cloaked" } else { "Uncloaked" };
     let target = slot.map_or_else(|| "DS4".to_string(), |s| format!("P{}", s + 1));
-    let power = match battery {
+    let power = match pad.battery {
         Some((_, BatteryStatus::Full)) => " - Full".to_string(),
         Some((pct, BatteryStatus::Charging)) => format!(" - {pct}% (charging)"),
         Some((pct, _)) => format!(" - {pct}%"),

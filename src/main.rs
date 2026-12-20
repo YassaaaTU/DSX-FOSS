@@ -8,6 +8,7 @@ mod hidhide;
 mod installer;
 mod pnp;
 mod remote_play;
+mod theme;
 mod tray;
 mod updater;
 mod vigem;
