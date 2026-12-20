@@ -88,6 +88,7 @@ const IDC_COMBO_LIGHTBAR: i32 = 2016;
 const IDC_COMBO_IDLE: i32 = 2017;
 const IDC_TGL_COMBO_OFF: i32 = 2018;
 const IDC_TGL_LOW_BATTERY: i32 = 2019;
+const IDC_TGL_CLOSE_TO_TRAY: i32 = 2020;
 const IDC_ICON: i32 = 2040;
 const IDC_TITLE: i32 = 2041;
 const IDC_SUBTITLE: i32 = 2042;
@@ -148,7 +149,7 @@ struct Ctl {
     rect: (i32, i32, i32, i32),
 }
 
-const CLIENT_SIZE: (i32, i32) = (820, 484);
+const CLIENT_SIZE: (i32, i32) = (820, 524);
 const ROW: i32 = 40;
 const PAD: i32 = 16;
 const COL_W: i32 = 380;
@@ -156,7 +157,7 @@ const COMBO_W: i32 = 184;
 const BUTTON_W: i32 = 132;
 const CARD_RADIUS: i32 = 8;
 /// `(x, y, rows)` of each card.
-const CARDS: [(i32, i32, i32); 4] = [(20, 104, 5), (20, 344, 3), (420, 104, 4), (420, 304, 4)];
+const CARDS: [(i32, i32, i32); 4] = [(20, 104, 5), (20, 344, 3), (420, 104, 5), (420, 344, 4)];
 
 const fn ctl(id: i32, kind: Kind, text: &'static str, x: i32, y: i32, w: i32, h: i32) -> Ctl {
     Ctl { id, kind, text, rect: (x, y, w, h) }
@@ -185,7 +186,7 @@ const fn button(id: i32, card: usize, row: i32, text: &'static str) -> Ctl {
 
 // Creation order is the Tab order. A label created right before its combo box names it for screen
 // readers. Headings and constant labels get IDs from 2050 up.
-const CONTROLS: [Ctl; 34] = [
+const CONTROLS: [Ctl; 35] = [
     ctl(IDC_ICON, Kind::Icon, "\u{E7FC}", 20, 18, 40, 44),
     ctl(IDC_TITLE, Kind::Title, "No controller", 70, 14, 560, 30),
     ctl(IDC_SUBTITLE, Kind::Subtitle, "", 70, 44, 560, 22),
@@ -211,6 +212,7 @@ const CONTROLS: [Ctl; 34] = [
     toggle(IDC_TGL_PARSEC, 2, 1, "Keep Player 1 slot (Parsec co-op)"),
     toggle(IDC_TGL_REMOTE_PLAY, 2, 2, "Pause for PS Remote Play"),
     toggle(IDC_TGL_AUTOSTART, 2, 3, "Start with Windows"),
+    toggle(IDC_TGL_CLOSE_TO_TRAY, 2, 4, "Minimize and close to tray"),
     section(2063, 3, "Tools"),
     label(2057, 3, 0, BUTTON_W, "Games see two controllers?"),
     button(IDC_BTN_EVICT, 3, 0, "Fix now"),
@@ -443,8 +445,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             on_job_done(hwnd, wparam as u8, *Box::from_raw(lparam as *mut Job));
             0
         }
-        // Minimizing a tray app hides it to the tray instead of leaving a taskbar button.
-        WM_SYSCOMMAND if wparam & 0xFFF0 == SC_MINIMIZE as usize => {
+        // With "Minimize and close to tray" on, minimizing hides the window instead of leaving a
+        // taskbar button. The title-bar button is caught before its animation; the taskbar
+        // button, Win+Down and Win+M minimize without SC_MINIMIZE, so hide after those too.
+        WM_SYSCOMMAND if wparam & 0xFFF0 == SC_MINIMIZE as usize && to_tray() => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_SIZE if wparam == SIZE_MINIMIZED as usize && to_tray() => {
             ShowWindow(hwnd, SW_HIDE);
             0
         }
@@ -499,8 +507,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             );
             0
         }
+        // The X button and Alt+F4. Quit stays in the tray menu.
         WM_CLOSE => {
-            DestroyWindow(hwnd);
+            if to_tray() {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_DESTROY => {
@@ -766,6 +779,10 @@ fn copy_wide(dst: &mut [u16], s: &str) {
     dst[len] = 0;
 }
 
+fn to_tray() -> bool {
+    shared().config().close_to_tray
+}
+
 unsafe fn show_window(hwnd: HWND) {
     sync_controls(hwnd);
     if IsIconic(hwnd) != 0 {
@@ -828,6 +845,7 @@ unsafe fn sync_controls(hwnd: HWND) {
     set_checked(hwnd, IDC_TGL_PARSEC, cfg.pin_host_slot_for_parsec);
     set_checked(hwnd, IDC_TGL_REMOTE_PLAY, cfg.auto_pause_for_remote_play);
     set_checked(hwnd, IDC_TGL_AUTOSTART, UI.with(|ui| ui.autostart.get()));
+    set_checked(hwnd, IDC_TGL_CLOSE_TO_TRAY, cfg.close_to_tray);
 }
 
 /// Title and one-line summary for the header.
@@ -959,14 +977,16 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
                 _ => c.idle_off_minutes = IDLE.get(i).map_or(c.idle_off_minutes, |o| o.0),
             });
         }
-        IDC_TGL_HIDHIDE | IDC_TGL_PARSEC | IDC_TGL_REMOTE_PLAY | IDC_TGL_COMBO_OFF | IDC_TGL_LOW_BATTERY => {
+        IDC_TGL_HIDHIDE | IDC_TGL_PARSEC | IDC_TGL_REMOTE_PLAY | IDC_TGL_COMBO_OFF | IDC_TGL_LOW_BATTERY
+        | IDC_TGL_CLOSE_TO_TRAY => {
             let on = is_checked(hwnd, id);
             shared.update_config(|c| match id {
                 IDC_TGL_HIDHIDE => c.auto_cloak_hidhide = on,
                 IDC_TGL_PARSEC => c.pin_host_slot_for_parsec = on,
                 IDC_TGL_REMOTE_PLAY => c.auto_pause_for_remote_play = on,
                 IDC_TGL_COMBO_OFF => c.ps_options_off = on,
-                _ => c.low_battery_alert = on,
+                IDC_TGL_LOW_BATTERY => c.low_battery_alert = on,
+                _ => c.close_to_tray = on,
             });
         }
         IDC_TGL_AUTOSTART | IDM_AUTOSTART => {

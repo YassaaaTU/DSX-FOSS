@@ -42,7 +42,7 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 - **Self-Contained Setup & Driver Provisioning:** Checks for **Nefarius ViGEmBus** and **Nefarius HidHide** on startup and installs them automatically from a local `./drivers` folder (offline) or directly from official Nefarius GitHub releases. Installers must carry a valid Nefarius Authenticode signature or they are refused.
 - **Automatic PS Remote Play Coexistence:** Detects `RemotePlay.exe` launching, cleanly releases `ViGEmBus` handles (including `Parsec` / `Nefarius VirtualPad Driver Service`), temporarily pauses virtual gamepad buses and uncloaks the DualSense so Sony's app doesn't crash, and restores everything automatically when PS Remote Play exits.
 - **Non-Intrusive Update Notification:** Checks GitHub Releases once, a few seconds after launch, from a short-lived helper process (silently skipped when offline), and lights up a button in the GUI when a newer release is available.
-- **Native Windows 11 Look:** Plain Win32 (no web view, no GPU framework), following the system light/dark mode, accent color and high-contrast themes live, with full keyboard navigation. Minimizing sends the window to the tray.
+- **Native Windows 11 Look:** Plain Win32 (no web view, no GPU framework), following the system light/dark mode, accent color and high-contrast themes live, with full keyboard navigation. Closing or minimizing the window keeps DSX-FOSS running in the tray (Quit is in the tray menu); the "Minimize and close to tray" setting turns this off.
 - **Start with Windows (no UAC prompt):** Autostart is a Task Scheduler sign-in task with highest privileges, so the elevated app starts silently in the tray instead of prompting at every sign-in.
 
 ---

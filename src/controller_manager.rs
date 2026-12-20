@@ -65,6 +65,9 @@ pub struct AppConfig {
     /// Holding PS + Options for 2 s turns a Bluetooth controller off.
     pub ps_options_off: bool,
     pub low_battery_alert: bool,
+    /// The window's close and minimize buttons hide it to the tray instead of quitting or leaving
+    /// a taskbar button.
+    pub close_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -82,6 +85,7 @@ impl Default for AppConfig {
             idle_off_minutes: 0,
             ps_options_off: true,
             low_battery_alert: true,
+            close_to_tray: true,
         }
     }
 }
