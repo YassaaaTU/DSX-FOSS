@@ -4,7 +4,7 @@
 [![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/YassaaaTU/DSX-FOSS)
 [![Language: Pure Rust](https://img.shields.io/badge/Built%20With-Pure%20Rust-DEA584)](Cargo.toml)
 
-**DSX-FOSS** is a lightweight (~530 KB), 100% offline-capable, open-source Sony **DualSense (`054C:0CE6`)** and **DualSense Edge (`054C:0DF2`)** controller mapper and virtual gamepad emulator for Windows 10 & 11.
+**DSX-FOSS** is a lightweight (~600 KB, ~2 MB of private memory while running), 100% offline-capable, open-source Sony **DualSense (`054C:0CE6`)** and **DualSense Edge (`054C:0DF2`)** controller mapper and virtual gamepad emulator for Windows 10 & 11.
 
 ![DSX-FOSS GUI](assets/screenshot.png)
 
@@ -19,12 +19,12 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 3. **Steam Input Hijacking:** When Steam starts before your mapper, `steam.exe` grabs the physical DualSense and blocks HidHide from cloaking it until the controller is physically unplugged and replugged.
 4. **Stick Drift & Couch Co-Op Slot Collisions:** Aging DualSense potentiometers exhibit micro-drift near center, and remote Couch Co-Op guests connecting over **Parsec** can steal XInput Slot 0 (Player 1) if the host controller briefly disconnects.
 
-**DSX-FOSS solves all of these in a single, zero-dependency ~530 KB native Rust executable:**
+**DSX-FOSS solves all of these in a single, zero-dependency ~600 KB native Rust executable:**
 - **100% Offline & Standalone:** Statically linked (`+crt-static`). No Steam, no internet requirement, no `.NET`, and no `VCRedist` needed.
 - **Zero Double-Input (Automatic HidHide Cloaking):** Talks directly to `\\.\HidHide` via kernel IOCTLs, automatically cloaking your physical DualSense and whitelisting only `dsx-foss.exe`.
 - **Automatic Steam Eviction:** If Steam is already holding an open handle to your DualSense, DSX-FOSS automatically sanitizes the HidHide whitelist and issues a soft `CfgMgr32` PnP device restart (`DICS_PROPCHANGE`)—forcing `steam.exe` to drop its handle so your controller is cloaked without unplugging the USB cable.
 - **Out-of-Process Crash Watchdog:** A dedicated lightweight watchdog (`dsx-foss.exe --watchdog <pid>`) waits on the main process kernel handle and guarantees HidHide cloaking is disabled if the app ever crashes or is killed via Task Manager.
-- **Built-In Radial Stick Anti-Drift:** True circular deadzone with smooth rescaling (`0%`, `3%`, `5% Default`, `8%`, `12%`) that eliminates potentiometer stick drift without creating axial cross-snapping.
+- **Built-In Radial Stick Anti-Drift:** True circular deadzone with smooth rescaling (`0%`, `3%`, `5% Default`, `8%`, `12%`, `15%`) that eliminates potentiometer stick drift without creating axial cross-snapping.
 - **Parsec Couch Co-Op Slot Pinning:** Pins the host's virtual Xbox 360 / DS4 controller on `ViGEmBus` Slot 0 (Player 1) and explicitly filters out remote Parsec/ViGEm virtual devices (`VID_045E&PID_028E`, `VID_054C&PID_05C4`) so remote friends always land cleanly on Player 2–4.
 
 ---
@@ -36,9 +36,10 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
   - **Xbox 360 (`XUSB`)** — Universal compatibility across 99% of PC games, with full rumble feedback.
   - **DualShock 4 (`DS4 v1`)** — Native PlayStation button prompts, lightbar, and touchpad click support.
 - **Adaptive Trigger Presets:** `Off (Linear)`, `Rigid / Heavy Resistance`, `Weapon Click (FPS)`, and `GameCube Click`.
-- **Self-Contained Setup & Driver Provisioning:** Checks for **Nefarius ViGEmBus** and **Nefarius HidHide** on startup and installs them automatically from a local `./drivers` folder (offline) or directly from official Nefarius GitHub releases.
+- **Self-Contained Setup & Driver Provisioning:** Checks for **Nefarius ViGEmBus** and **Nefarius HidHide** on startup and installs them automatically from a local `./drivers` folder (offline) or directly from official Nefarius GitHub releases. Installers must carry a valid Nefarius Authenticode signature or they are refused.
 - **Automatic PS Remote Play Coexistence:** Detects `RemotePlay.exe` launching, cleanly releases `ViGEmBus` handles (including `Parsec` / `Nefarius VirtualPad Driver Service`), temporarily pauses virtual gamepad buses and uncloaks the DualSense so Sony's app doesn't crash, and restores everything automatically when PS Remote Play exits.
-- **Non-Intrusive Update Notification:** Checks GitHub Releases asynchronously on a background thread (silently skipped when offline) and lights up a button in the GUI when a newer release is available.
+- **Non-Intrusive Update Notification:** Checks GitHub Releases once, a few seconds after launch, from a short-lived helper process (silently skipped when offline), and lights up a button in the GUI when a newer release is available.
+- **Start with Windows (no UAC prompt):** Autostart is a Task Scheduler sign-in task with highest privileges, so the elevated app starts silently in the tray instead of prompting at every sign-in.
 
 ---
 
@@ -55,8 +56,8 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 
 ### Option 2: Single-File Portable (`dsx-foss.exe`)
 1. Download **`dsx-foss.exe`** and place it in any folder.
-2. Double-click **`dsx-foss.exe`**. Settings are saved alongside the executable in `dsx-foss-config.json`.
-3. *(Optional Air-Gapped / Offline Driver Bundle)*: Place `ViGEmBus_1.22.0_x64_x86_arm64.exe` and `HidHide_1.5.230_x64.exe` inside a `./drivers/` subfolder next to `dsx-foss.exe` for 100% offline driver installation on brand-new PCs.
+2. Double-click **`dsx-foss.exe`**. Settings are saved in `%LOCALAPPDATA%\DSX-FOSS\config.json`.
+3. *(Optional Air-Gapped / Offline Driver Bundle)*: Place the official Nefarius installers (for example `ViGEmBus_1.22.0_x64_x86_arm64.exe` and `HidHide_1.5.230_x64.exe`; any `ViGEmBus*.exe` / `HidHide*.exe` works) inside a `./drivers/` subfolder next to `dsx-foss.exe` for 100% offline driver installation on brand-new PCs.
 
 ---
 
@@ -66,6 +67,7 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 | :--- | :--- |
 | *(none)* | Launches the DSX-FOSS Control Window and System Tray icon |
 | `--minimized` | Starts DSX-FOSS minimized directly to the Windows System Tray |
+| `--no-elevate` | Skips the automatic administrator relaunch (Steam eviction and PS Remote Play mode then need an elevated start) |
 | `--install` | Runs the interactive Setup Wizard (installs app, shortcuts, uninstaller, and missing drivers) |
 | `--install /S` | Silent unattended installation (compatible with WinGet / deployment scripts) |
 | `--uninstall` | Cleanly stops DSX-FOSS, uncloaks all controllers, and removes shortcuts & files |
@@ -109,7 +111,7 @@ Because DSX-FOSS is a 100% free open-source project without a paid commercial EV
 
 ## Automatic Update Tracking
 
-By default, DSX-FOSS checks GitHub Releases for [`YassaaaTU/DSX-FOSS`](https://github.com/YassaaaTU/DSX-FOSS) (configured via `DEFAULT_GITHUB_REPO` in [`src/updater.rs`](src/updater.rs), or overridden via `"github_repo"` in `dsx-foss-config.json`):
+By default, DSX-FOSS checks GitHub Releases for [`YassaaaTU/DSX-FOSS`](https://github.com/YassaaaTU/DSX-FOSS) (configured via `DEFAULT_GITHUB_REPO` in [`src/updater.rs`](src/updater.rs), or overridden via `"github_repo"` in `%LOCALAPPDATA%\DSX-FOSS\config.json`):
 ```json
 {
   "github_repo": "YassaaaTU/DSX-FOSS"
