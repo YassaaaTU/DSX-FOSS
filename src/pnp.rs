@@ -29,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 /// SetupAPI device-information set, destroyed on drop.
 pub struct DevInfoSet(HDEVINFO);
@@ -419,6 +419,71 @@ pub fn open_dualsense(dev: &DiscoveredDualSense, allow_bounce: bool, force_bounc
     Ok(device)
 }
 
+/// Local Bluetooth radios register `GUID_BLUETOOTH_RADIO_INTERFACE` (current drivers) or
+/// `GUID_BTHPORT_DEVICE_INTERFACE` (older ones).
+const RADIO_INTERFACES: [GUID; 2] = [
+    GUID::from_u128(0x92383b0e_f90e_4ac9_8d44_8c2d0d0ebda2),
+    GUID::from_u128(0x0850302a_b344_4fda_9be9_90576b8d46f0),
+];
+/// `IOCTL_BTH_DISCONNECT_DEVICE` (bthioctl.h): input is the remote `BTH_ADDR`.
+const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
+
+/// Bluetooth address of a paired controller, from its parent node
+/// `BTHENUM\{...}_VID&0002054C_PID&0CE6\B&62612BF&0&D0BCC1221794_C00000000`.
+pub fn bluetooth_address(parent_instance_id: &str) -> Option<u64> {
+    let last = parent_instance_id.rsplit(['\\', '&']).next()?;
+    let hex = last.split('_').next()?;
+    if hex.len() != 12 {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok().filter(|&a| a != 0)
+}
+
+/// Drops the Bluetooth link to `address` without turning the PC's Bluetooth off. A DualSense
+/// switches itself off when its link drops, exactly like holding its PS button.
+pub fn disconnect_bluetooth(address: u64) -> Result<(), String> {
+    let mut error = None;
+    let radios = RADIO_INTERFACES.iter().flat_map(|guid| {
+        let set = DevInfoSet::new(Some(guid), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        set.map(|set| set.interfaces(guid).map(|(path, _)| path).collect::<Vec<_>>()).unwrap_or_default()
+    });
+    for path in radios {
+        let h = unsafe {
+            CreateFileW(
+                wide(&path).as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        let Some(radio) = Handle::new(h) else {
+            error = Some(unsafe { GetLastError() });
+            continue;
+        };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                radio.raw(),
+                IOCTL_BTH_DISCONNECT_DEVICE,
+                &address as *const u64 as *const c_void,
+                mem::size_of::<u64>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        error = Some(unsafe { GetLastError() });
+    }
+    Err(error.map_or_else(|| "no Bluetooth radio found".into(), |e| format!("Bluetooth error {e}")))
+}
+
 /// Returns `true` if the HID device delivers an input report within `timeout_ms`. Tells a live
 /// Bluetooth DualSense apart from a powered-off "ghost" node without ever blocking longer than that.
 pub fn is_streaming(device_path: &str, timeout_ms: u32) -> bool {
@@ -481,9 +546,21 @@ mod tests {
     }
 
     #[test]
+    fn test_bluetooth_address_from_parent_id() {
+        let parent = r"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\B&62612BF&0&D0BCC1221794_C00000000";
+        assert_eq!(bluetooth_address(parent), Some(0xD0BC_C122_1794));
+        assert_eq!(bluetooth_address(r"USB\VID_054C&PID_0CE6\9&545E2E8&0&1"), None);
+        assert_eq!(bluetooth_address(""), None);
+        // No device has this address: fails cleanly with or without a radio, and touches nothing.
+        assert!(disconnect_bluetooth(0x0000_0000_0001).is_err());
+    }
+
+    #[test]
     fn test_enumeration_does_not_panic() {
         let _ = enumerate_dualsense_devices();
         let ids = known_dualsense_ids();
         assert!(ids.iter().all(|id| *id == id.to_ascii_uppercase()));
     }
 }
+
+
