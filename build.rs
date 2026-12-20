@@ -1,5 +1,5 @@
-//! Embeds the application icon (`assets/icon.ico`) and the Windows application manifest
-//! (Common Controls v6 visual styles, per-monitor-v2 DPI awareness, segment heap, `asInvoker`)
+//! Embeds the application icon (`assets/icon.ico`), the version resource and the Windows application
+//! manifest (Common Controls v6 visual styles, per-monitor-v2 DPI awareness, segment heap, `asInvoker`)
 //! into `dsx-foss.exe` through the Windows SDK resource compiler.
 
 use std::env;
@@ -56,12 +56,42 @@ fn main() {
     .expect("failed to write app.manifest");
 
     // Resource ID 1: application / tray icon. Resource ID 1 of type 24 (RT_MANIFEST): the manifest.
+    // VERSIONINFO: the name and version Explorer, Task Manager and the notification settings show.
     let escape = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
     let rc_path = out_dir.join("app.rc");
     let res_path = out_dir.join("app.res");
     fs::write(
         &rc_path,
-        format!("1 ICON \"{}\"\n1 24 \"{}\"\n", escape(&manifest_dir.join("assets").join("icon.ico")), escape(&manifest_path)),
+        format!(
+            r#"1 ICON "{icon}"
+1 24 "{manifest}"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "DSX-FOSS"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "dsx-foss"
+      VALUE "OriginalFilename", "dsx-foss.exe"
+      VALUE "ProductName", "DSX-FOSS"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+            icon = escape(&manifest_dir.join("assets").join("icon.ico")),
+            manifest = escape(&manifest_path),
+        ),
     )
     .expect("failed to write app.rc");
 
