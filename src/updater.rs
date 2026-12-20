@@ -66,8 +66,9 @@ pub fn check_latest_release_out_of_process(repo_slug: &str) -> Option<UpdateInfo
 pub fn run_check_update_cli(repo_slug: &str) -> i32 {
     match check_github_latest_release(repo_slug) {
         Some(UpdateInfo { latest_tag: Some(tag), release_url: Some(url), .. }) => {
-            println!("{tag}\n{url}");
-            0
+            // Not `println!`: if the app quit meanwhile, the pipe is gone and that would abort.
+            use std::io::Write;
+            i32::from(writeln!(std::io::stdout(), "{tag}\n{url}").is_err())
         }
         _ => 1,
     }
