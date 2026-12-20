@@ -6,6 +6,7 @@ use std::time::Duration;
 use std::{mem, ptr};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
 };
@@ -104,4 +105,22 @@ pub fn run_hidden(program: &str, args: &[&str]) -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Reads `HKCU\<subkey>\<value>` into `buf` (`flags`: allowed types, e.g. `RRF_RT_REG_SZ`).
+/// Returns the byte count, or `None` if it is missing, of another type, or larger than `buf`.
+pub fn reg_read_user(subkey: &str, value: &str, flags: REG_ROUTINE_FLAGS, buf: &mut [u8]) -> Option<usize> {
+    let mut len = buf.len() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(subkey).as_ptr(),
+            wide(value).as_ptr(),
+            flags,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(len as usize)
 }

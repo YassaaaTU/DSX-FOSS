@@ -5,7 +5,7 @@ use crate::controller_manager::AppConfig;
 use crate::driver_setup::{install_missing_drivers, ps_quote, DriverHealth};
 use crate::hidhide::HidHideClient;
 use crate::updater::CURRENT_VERSION;
-use crate::win::{from_wide, is_elevated, run_hidden, wide, Handle};
+use crate::win::{from_wide, is_elevated, reg_read_user, run_hidden, wide, Handle};
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE};
@@ -234,19 +234,10 @@ fn register_uninstaller(target_dir: &Path, target_exe: &Path) {
 /// The `Run` value's command line, if present.
 fn run_value() -> Option<String> {
     let mut buf = [0u16; 1024];
-    let mut bytes = (buf.len() * 2) as u32;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(RUN_SUBKEY).as_ptr(),
-            wide(APP_NAME).as_ptr(),
-            RRF_RT_REG_SZ,
-            ptr::null_mut(),
-            buf.as_mut_ptr() as *mut _,
-            &mut bytes,
-        )
-    };
-    (rc == 0).then(|| from_wide(&buf))
+    // SAFETY: plain-old-data reinterpretation of the u16 buffer as bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 2) };
+    reg_read_user(RUN_SUBKEY, APP_NAME, RRF_RT_REG_SZ, bytes)?;
+    Some(from_wide(&buf))
 }
 
 fn run_value_present() -> bool {
