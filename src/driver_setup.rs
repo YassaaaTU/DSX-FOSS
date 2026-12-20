@@ -1,21 +1,33 @@
-//! Brand-new machine readiness: checks whether `ViGEmBus` and `HidHide` kernel drivers
-//! are installed, and provides a 1-click installer supporting both 100% offline bundled
-//! installers (`./drivers/*.exe` or `*.msi`) and automatic download from official Nefarius
-//! WHQL-signed GitHub releases.
+//! Brand-new machine readiness: checks whether the `ViGEmBus` and `HidHide` kernel drivers are
+//! installed and installs missing ones, from a bundled `drivers\` folder (100% offline) or from the
+//! official Nefarius GitHub releases. Installers must carry a valid Nefarius signature.
 
 use crate::hidhide::HidHideClient;
+use crate::updater::http_get;
 use crate::vigem::VirtualController;
-use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-pub const VIGEMBUS_OFFICIAL_URL: &str =
-    "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
-pub const HIDHIDE_OFFICIAL_URL: &str =
-    "https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe";
+struct Driver {
+    name: &'static str,
+    /// Offline installers are matched by this file-name prefix (any version).
+    prefix: &'static str,
+    url: &'static str,
+}
+
+const VIGEMBUS: Driver = Driver {
+    name: "ViGEmBus v1.22.0",
+    prefix: "ViGEmBus",
+    url: "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe",
+};
+const HIDHIDE: Driver = Driver {
+    name: "HidHide v1.5.230",
+    prefix: "HidHide",
+    url: "https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe",
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverHealth {
@@ -36,97 +48,133 @@ impl DriverHealth {
     }
 }
 
-/// Returns the `drivers/` directory next to `dsx-foss.exe` for offline portable installations.
+/// The `drivers\` directory next to `dsx-foss.exe` (offline bundle and download cache).
 pub fn offline_drivers_dir() -> PathBuf {
-    let mut dir = env::current_exe()
+    std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.push("drivers");
-    dir
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("drivers")
 }
 
 /// Installs any missing kernel driver (`ViGEmBus` and/or `HidHide`).
 ///
-/// 1. First checks `./drivers/` next to `dsx-foss.exe` for offline installers (`ViGEmBus*.exe` / `HidHide*.exe`).
-/// 2. If not cached locally, downloads the official WHQL-signed installer into `./drivers/` so future
-///    installations on offline PCs work without internet.
-/// 3. Runs the installer with elevation (`Start-Process -Verb RunAs -Wait`).
+/// 1. Uses an installer already in `drivers\` (`ViGEmBus*.exe` / `HidHide*.exe`, newest name wins).
+/// 2. Otherwise downloads the official installer into `drivers\`, so later offline installs work.
+/// 3. Verifies its Authenticode signature, then runs it elevated and waits for it.
 pub fn install_missing_drivers() -> Result<String, String> {
     let health = DriverHealth::check();
     if health.all_ready() {
         return Ok("Both ViGEmBus and HidHide drivers are already installed and active!".into());
     }
 
-    let drivers_dir = offline_drivers_dir();
-    let _ = fs::create_dir_all(&drivers_dir);
+    let dir = offline_drivers_dir();
+    let _ = fs::create_dir_all(&dir);
 
-    let mut installed_list = Vec::new();
-
-    if !health.vigem_installed {
-        let installer_path = drivers_dir.join("ViGEmBus_1.22.0_Setup.exe");
-        if !installer_path.exists() {
-            download_file(VIGEMBUS_OFFICIAL_URL, &installer_path)?;
+    let mut installed = Vec::new();
+    let mut reboot = false;
+    for (missing, driver) in [(!health.vigem_installed, &VIGEMBUS), (!health.hidhide_installed, &HIDHIDE)] {
+        if !missing {
+            continue;
         }
-        run_elevated_installer(&installer_path, &["/passive", "/norestart"])?;
-        installed_list.push("ViGEmBus v1.22.0");
-    }
-
-    if !health.hidhide_installed {
-        let installer_path = drivers_dir.join("HidHide_1.5.230_Setup.exe");
-        if !installer_path.exists() {
-            download_file(HIDHIDE_OFFICIAL_URL, &installer_path)?;
-        }
-        run_elevated_installer(&installer_path, &["/passive", "/norestart"])?;
-        installed_list.push("HidHide v1.5.230");
+        let installer = match find_offline_installer(&dir, driver.prefix) {
+            Some(path) => path,
+            None => download(driver.url, &dir)?,
+        };
+        reboot |= run_verified_installer(&installer)?;
+        installed.push(driver.name);
     }
 
     Ok(format!(
-        "Successfully ran setup for: {}. (If HidHide was newly installed, a reboot may be recommended for kernel filter registration).",
-        installed_list.join(" & ")
+        "Successfully installed: {}.{}",
+        installed.join(" & "),
+        if reboot { " Please reboot to finish setting up the drivers." } else { "" }
     ))
 }
 
-fn download_file(url: &str, dest: &PathBuf) -> Result<(), String> {
-    let ps_cmd = format!(
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-        url,
-        dest.to_string_lossy()
-    );
-    let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed to invoke PowerShell downloader: {}", e))?;
-
-    if !status.success() || !dest.exists() {
-        return Err(format!(
-            "Could not download driver from {} (Offline? Place installer in '{}')",
-            url,
-            dest.display()
-        ));
-    }
-    Ok(())
+fn find_offline_installer(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            name.starts_with(&prefix.to_ascii_lowercase()) && name.ends_with(".exe")
+        })
+        .max()
 }
 
-fn run_elevated_installer(installer: &PathBuf, args: &[&str]) -> Result<(), String> {
-    let args_joined = args.join(" ");
-    let ps_cmd = format!(
-        "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait",
-        installer.to_string_lossy(),
-        args_joined
+/// Downloads to `<name>.part` and renames on success, so an interrupted download never leaves a
+/// truncated installer behind.
+fn download(url: &str, dir: &Path) -> Result<PathBuf, String> {
+    let name = url.rsplit('/').next().unwrap_or("driver-setup.exe");
+    let dest = dir.join(name);
+    let offline_hint = || format!("Could not download {name} (offline? place the installer in '{}')", dir.display());
+    let bytes = http_get(url, 64 << 20).map_err(|e| format!("{}: {e}", offline_hint()))?;
+    let part = dest.with_extension("part");
+    fs::write(&part, bytes)
+        .and_then(|_| fs::rename(&part, &dest))
+        .map_err(|e| format!("Failed to save {}: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+/// Single-quoted PowerShell literal.
+pub fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Verifies the installer is Nefarius-signed and untampered, then runs it elevated and waits.
+/// Returns whether a reboot is required.
+fn run_verified_installer(installer: &Path) -> Result<bool, String> {
+    // `UnknownError` is accepted because offline PCs cannot reach revocation servers; anything
+    // unsigned, tampered (`HashMismatch`) or chained to an untrusted root is refused.
+    let script = format!(
+        "$p = {path}; $s = Get-AuthenticodeSignature -LiteralPath $p; \
+         if ($s.Status -notin 'Valid','UnknownError' -or $s.SignerCertificate.Subject -notmatch 'Nefarius|glinger') {{ exit 87 }}; \
+         $r = Start-Process -FilePath $p -ArgumentList '/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
+        path = ps_quote(&installer.to_string_lossy())
     );
     let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .map_err(|e| format!("Failed to launch driver installer: {}", e))?;
+        .map_err(|e| format!("Failed to launch driver installer: {e}"))?;
 
-    if !status.success() {
-        return Err(format!(
-            "Installer '{}' exited with non-zero status",
+    match status.code() {
+        Some(0) => Ok(false),
+        Some(3010 | 1641) => Ok(true),
+        Some(87) => Err(format!(
+            "Refused to run '{}': it is not validly signed by Nefarius. Delete it and try again.",
             installer.display()
-        ));
+        )),
+        code => Err(format!(
+            "Installer '{}' did not complete (exit code {}). Was the UAC prompt declined?",
+            installer.display(),
+            code.map_or("unknown".into(), |c| c.to_string())
+        )),
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ps_quote_escapes_single_quotes() {
+        assert_eq!(ps_quote(r"C:\Users\O'Brien\x.exe"), r"'C:\Users\O''Brien\x.exe'");
+    }
+
+    #[test]
+    fn test_offline_installer_lookup_matches_official_names() {
+        let dir = std::env::temp_dir().join(format!("dsx-drivers-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("ViGEmBus_1.22.0_x64_x86_arm64.exe"), b"x").unwrap();
+        fs::write(dir.join("HidHide_1.5.230_x64.exe"), b"x").unwrap();
+        fs::write(dir.join("HidHide_1.5.230_x64.part"), b"x").unwrap();
+        assert!(find_offline_installer(&dir, "ViGEmBus").is_some());
+        assert_eq!(
+            find_offline_installer(&dir, "HidHide").unwrap().file_name().unwrap(),
+            "HidHide_1.5.230_x64.exe"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

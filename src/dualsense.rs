@@ -4,10 +4,6 @@
 use crate::crc32::{sign_bt_output_crc32, validate_bt_input_crc32};
 use serde::{Deserialize, Serialize};
 
-pub const SONY_VID: u16 = 0x054C;
-pub const DUALSENSE_PID: u16 = 0x0CE6;
-pub const DUALSENSE_EDGE_PID: u16 = 0x0DF2;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransportType {
     Usb,
@@ -70,6 +66,9 @@ pub struct DualSenseState {
     pub accel_y: i16,
     pub accel_z: i16,
 
+    /// IMU sample time in 0.33 µs ticks (wraps).
+    pub sensor_timestamp: u32,
+
     pub touch_1: TouchPoint,
     pub touch_2: TouchPoint,
 
@@ -112,6 +111,7 @@ impl Default for DualSenseState {
             accel_x: 0,
             accel_y: 0,
             accel_z: 0,
+            sensor_timestamp: 0,
             touch_1: TouchPoint::default(),
             touch_2: TouchPoint::default(),
             battery_percent: 100,
@@ -128,114 +128,103 @@ pub enum ParseError {
 }
 
 impl DualSenseState {
-    /// Parses either a USB (`0x01`, 64 bytes) or Bluetooth (`0x31`, 78 bytes or basic `0x01` 10+ bytes) input report.
-    pub fn parse_report(buf: &[u8]) -> Result<(Self, TransportType), ParseError> {
-        if buf.is_empty() {
-            return Err(ParseError::TooShort);
-        }
-
-        match buf[0] {
-            0x01 => {
-                // USB native report (64 bytes) or basic uninitialized Bluetooth report (10+ bytes)
-                if buf.len() < 10 {
-                    return Err(ParseError::TooShort);
-                }
-                let state = Self::parse_payload(&buf[1..]);
-                Ok((state, TransportType::Usb))
-            }
-            0x31 => {
-                // Full Native Bluetooth report (78 bytes)
-                if buf.len() < 78 {
-                    return Err(ParseError::TooShort);
-                }
-                let report_78: &[u8; 78] = buf[..78].try_into().unwrap();
+    /// Parses one input report. `transport` comes from enumeration: report `0x01` means different
+    /// things on USB (full 64-byte report) and Bluetooth (10-byte DS4-style compatibility report sent
+    /// until the pad is switched to full `0x31` reports).
+    pub fn parse_report(buf: &[u8], transport: TransportType) -> Result<Self, ParseError> {
+        match (buf.first().copied(), transport) {
+            (None, _) => Err(ParseError::TooShort),
+            (Some(0x01), TransportType::Usb) if buf.len() >= 11 => Ok(Self::parse_full(&buf[1..])),
+            (Some(0x01), TransportType::Bluetooth) if buf.len() >= 10 => Ok(Self::parse_bt_basic(&buf[1..10])),
+            (Some(0x31), _) if buf.len() >= 78 => {
+                let report_78: &[u8; 78] = buf[..78].try_into().map_err(|_| ParseError::TooShort)?;
                 if !validate_bt_input_crc32(report_78) {
                     return Err(ParseError::CrcMismatch);
                 }
-                // In BT 0x31, byte 0 is 0x31, byte 1 is the BT header tag, so payload starts at offset 2
-                let state = Self::parse_payload(&buf[2..74]);
-                Ok((state, TransportType::Bluetooth))
+                // Byte 1 is the Bluetooth header tag; the payload matches USB from byte 2.
+                Ok(Self::parse_full(&buf[2..74]))
             }
-            other => Err(ParseError::UnknownReportId(other)),
+            (Some(0x01 | 0x31), _) => Err(ParseError::TooShort),
+            (Some(other), _) => Err(ParseError::UnknownReportId(other)),
         }
     }
 
-    /// Parses the core DualSense payload starting at `Left Stick X` (byte 0 of slice).
+    /// Decodes the three button bytes shared by every report layout.
     #[inline]
-    fn parse_payload(p: &[u8]) -> Self {
+    fn set_buttons(&mut self, b0: u8, b1: u8, b2: u8) {
+        let hat = b0 & 0x0F;
+        self.dpad_hat = if hat > 7 { 8 } else { hat };
+        self.dpad_up = matches!(hat, 0 | 1 | 7);
+        self.dpad_right = matches!(hat, 1..=3);
+        self.dpad_down = matches!(hat, 3..=5);
+        self.dpad_left = matches!(hat, 5..=7);
+
+        self.square = b0 & 0x10 != 0;
+        self.cross = b0 & 0x20 != 0;
+        self.circle = b0 & 0x40 != 0;
+        self.triangle = b0 & 0x80 != 0;
+
+        self.l1 = b1 & 0x01 != 0;
+        self.r1 = b1 & 0x02 != 0;
+        self.l2_btn = b1 & 0x04 != 0;
+        self.r2_btn = b1 & 0x08 != 0;
+        self.create = b1 & 0x10 != 0;
+        self.options = b1 & 0x20 != 0;
+        self.l3 = b1 & 0x40 != 0;
+        self.r3 = b1 & 0x80 != 0;
+
+        self.ps = b2 & 0x01 != 0;
+        self.touchpad_click = b2 & 0x02 != 0;
+        self.mute = b2 & 0x04 != 0;
+    }
+
+    /// Bluetooth compatibility report payload: sticks, 3 button bytes (last one carries a 6-bit
+    /// counter above PS/touchpad), then L2/R2.
+    #[inline]
+    fn parse_bt_basic(p: &[u8]) -> Self {
+        let mut s = Self { lx: p[0], ly: p[1], rx: p[2], ry: p[3], l2: p[7], r2: p[8], ..Self::default() };
+        s.set_buttons(p[4], p[5], p[6] & 0x03);
+        s
+    }
+
+    /// Full report payload starting at `Left Stick X` (USB byte 1 / Bluetooth `0x31` byte 2),
+    /// laid out as Linux `hid-playstation`'s `struct dualsense_input_report`.
+    #[inline]
+    fn parse_full(p: &[u8]) -> Self {
         let mut s = Self::default();
-        if p.len() < 9 {
+        if p.len() < 10 {
             return s;
         }
+        (s.lx, s.ly, s.rx, s.ry, s.l2, s.r2) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+        // p[6] is the report sequence counter.
+        s.set_buttons(p[7], p[8], p[9]);
 
-        s.lx = p[0];
-        s.ly = p[1];
-        s.rx = p[2];
-        s.ry = p[3];
-        s.l2 = p[4];
-        s.r2 = p[5];
-        // p[6] is sequence counter
-
-        let b0 = p[7];
-        let hat = b0 & 0x0F;
-        s.dpad_hat = if hat > 7 { 8 } else { hat };
-        s.dpad_up = matches!(hat, 0 | 1 | 7);
-        s.dpad_right = matches!(hat, 1 | 2 | 3);
-        s.dpad_down = matches!(hat, 3 | 4 | 5);
-        s.dpad_left = matches!(hat, 5 | 6 | 7);
-
-        s.square = (b0 & 0x10) != 0;
-        s.cross = (b0 & 0x20) != 0;
-        s.circle = (b0 & 0x40) != 0;
-        s.triangle = (b0 & 0x80) != 0;
-
-        let b1 = p[8];
-        s.l1 = (b1 & 0x01) != 0;
-        s.r1 = (b1 & 0x02) != 0;
-        s.l2_btn = (b1 & 0x04) != 0;
-        s.r2_btn = (b1 & 0x08) != 0;
-        s.create = (b1 & 0x10) != 0;
-        s.options = (b1 & 0x20) != 0;
-        s.l3 = (b1 & 0x40) != 0;
-        s.r3 = (b1 & 0x80) != 0;
-
-        if p.len() >= 10 {
-            let b2 = p[9];
-            s.ps = (b2 & 0x01) != 0;
-            s.touchpad_click = (b2 & 0x02) != 0;
-            s.mute = (b2 & 0x04) != 0;
+        if p.len() >= 31 {
+            let le16 = |i: usize| i16::from_le_bytes([p[i], p[i + 1]]);
+            s.gyro_pitch = le16(15);
+            s.gyro_yaw = le16(17);
+            s.gyro_roll = le16(19);
+            s.accel_x = le16(21);
+            s.accel_y = le16(23);
+            s.accel_z = le16(25);
+            s.sensor_timestamp = u32::from_le_bytes([p[27], p[28], p[29], p[30]]);
         }
 
-        // IMU (Gyroscope + Accelerometer) at payload offset 15..27 (USB bytes 16..28)
-        if p.len() >= 27 {
-            s.gyro_pitch = i16::from_le_bytes([p[15], p[16]]);
-            s.gyro_yaw = i16::from_le_bytes([p[17], p[18]]);
-            s.gyro_roll = i16::from_le_bytes([p[19], p[20]]);
-            s.accel_x = i16::from_le_bytes([p[21], p[22]]);
-            s.accel_y = i16::from_le_bytes([p[23], p[24]]);
-            s.accel_z = i16::from_le_bytes([p[25], p[26]]);
-        }
-
-        // Touchpad points at payload offset 32..40 (USB bytes 33..41)
         if p.len() >= 40 {
             s.touch_1 = Self::parse_touch(&p[32..36]);
             s.touch_2 = Self::parse_touch(&p[36..40]);
         }
 
-        // Battery at payload offset 52 (USB byte 53, BT byte 54)
         if p.len() >= 53 {
             let bat = p[52];
-            let level_nibble = bat & 0x0F;
-            let status_nibble = (bat >> 4) & 0x0F;
-            s.battery_percent = ((level_nibble as u16 * 10 + 5).min(100)) as u8;
-            s.battery_status = match status_nibble {
+            s.battery_percent = ((bat & 0x0F) as u16 * 10 + 5).min(100) as u8;
+            s.battery_status = match bat >> 4 {
                 0x00 => BatteryStatus::Discharging,
                 0x01 => BatteryStatus::Charging,
                 0x02 => BatteryStatus::Full,
                 other => BatteryStatus::Unknown(other),
             };
         }
-
         s
     }
 
@@ -314,6 +303,12 @@ impl TriggerPreset {
     }
 }
 
+/// Player-indicator LED pattern for a 0-based XInput slot (same patterns as a PS5 / Linux `hid-playstation`).
+pub fn player_leds_for_slot(slot: u32) -> u8 {
+    const PATTERNS: [u8; 4] = [0b00100, 0b01010, 0b10101, 0b11011];
+    PATTERNS.get(slot as usize).copied().unwrap_or(0b11111)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DualSenseOutputState {
     pub right_rumble: u8, // High-frequency small motor
@@ -386,9 +381,10 @@ impl DualSenseOutputState {
         dst[46] = self.lightbar_b;
     }
 
-    /// Builds a 64-byte USB Output Report (`0x02`).
-    pub fn build_usb_report(&self) -> [u8; 64] {
-        let mut buf = [0u8; 64];
+    /// Builds the USB Output Report (`0x02`): report ID + 47-byte payload. The caller zero-pads it to
+    /// the device's `OutputReportByteLength`, which Windows requires for `WriteFile`.
+    pub fn build_usb_report(&self) -> [u8; 48] {
+        let mut buf = [0u8; 48];
         buf[0] = 0x02;
         self.write_core_payload(&mut buf[1..48]);
         buf
@@ -425,8 +421,7 @@ mod tests {
         usb[10] = 0x01;       // PS Button
         usb[53] = 0x18;       // Charging (1), Level 8 (~85%)
 
-        let (state, transport) = DualSenseState::parse_report(&usb).unwrap();
-        assert_eq!(transport, TransportType::Usb);
+        let state = DualSenseState::parse_report(&usb, TransportType::Usb).unwrap();
         assert!(state.cross);
         assert!(state.dpad_right);
         assert!(!state.dpad_up);
@@ -459,10 +454,53 @@ mod tests {
         let crc = compute_seeded_crc32(0xA1, &bt[..74]).to_le_bytes();
         bt[74..78].copy_from_slice(&crc);
 
-        let (state, transport) = DualSenseState::parse_report(&bt).unwrap();
-        assert_eq!(transport, TransportType::Bluetooth);
+        let state = DualSenseState::parse_report(&bt, TransportType::Bluetooth).unwrap();
         assert!(state.triangle);
         assert_eq!(state.l2, 255);
         assert_eq!(state.r2, 128);
+
+        // Corrupted CRC is rejected instead of producing phantom input.
+        bt[9] ^= 0x01;
+        assert_eq!(
+            DualSenseState::parse_report(&bt, TransportType::Bluetooth),
+            Err(ParseError::CrcMismatch)
+        );
+    }
+
+    #[test]
+    fn test_bt_basic_report_uses_ds4_layout() {
+        // Windows zero-pads short reports to InputReportByteLength (78 on Bluetooth).
+        let mut bt = [0u8; 78];
+        bt[0] = 0x01;
+        bt[1] = 0x80; // LX
+        bt[2] = 0x00; // LY full up
+        bt[3] = 0x80;
+        bt[4] = 0x80;
+        bt[5] = 0x20 | 0x08; // Cross + neutral hat
+        bt[6] = 0x02; // R1
+        bt[7] = 0x01 | 0xFC; // PS + counter bits (must not leak into mute)
+        bt[8] = 10; // L2
+        bt[9] = 250; // R2
+
+        let s = DualSenseState::parse_report(&bt, TransportType::Bluetooth).unwrap();
+        assert!(s.cross && s.r1 && s.ps);
+        assert!(!s.mute && !s.touchpad_click && !s.dpad_up);
+        assert_eq!((s.l2, s.r2, s.ly), (10, 250, 0));
+
+        // The same bytes on USB are the full layout, where byte 5 is the L2 axis.
+        let usb = DualSenseState::parse_report(&bt, TransportType::Usb).unwrap();
+        assert_eq!(usb.l2, 0x28);
+    }
+
+    #[test]
+    fn test_output_reports_layout() {
+        let out = DualSenseOutputState { left_rumble: 7, right_rumble: 9, ..Default::default() };
+        let usb = out.build_usb_report();
+        assert_eq!((usb[0], usb[3], usb[4]), (0x02, 9, 7));
+        let bt = out.build_bt_report(3);
+        assert_eq!((bt[0], bt[1] >> 4), (0x31, 3));
+        assert_eq!(compute_seeded_crc32(0xA2, &bt[..74]).to_le_bytes(), bt[74..78]);
+        assert_eq!(player_leds_for_slot(0), 0b00100);
+        assert_eq!(player_leds_for_slot(9), 0b11111);
     }
 }

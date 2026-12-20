@@ -1,18 +1,19 @@
 //! Out-of-process crash watchdog (`--watchdog <parent_pid>`).
-//! Ensures that if `dsx-foss.exe` crashes or is killed via Task Manager (`TerminateProcess`),
-//! HidHide is immediately uncloaked so the physical DualSense controller is never left inaccessible.
+//!
+//! If `dsx-foss.exe` crashes or is killed from Task Manager, it cannot uncloak the controller itself.
+//! A tiny companion process blocks (0% CPU) on the parent's process handle and, if the parent ended
+//! abnormally, switches HidHide off so the physical DualSense never stays hidden.
 
 use crate::hidhide::HidHideClient;
+use crate::win::Handle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
-    PROCESS_SYNCHRONIZE,
+    GetCurrentProcessId, GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
-/// Spawns a background `--watchdog <current_pid>` companion process that blocks at 0% CPU
-/// on the parent process handle and uncloaks HidHide if the parent terminates unexpectedly.
+/// Spawns `dsx-foss.exe --watchdog <current_pid>`.
 pub fn spawn_crash_watchdog() {
     if let Ok(exe) = std::env::current_exe() {
         let pid = unsafe { GetCurrentProcessId() };
@@ -27,17 +28,20 @@ pub fn spawn_crash_watchdog() {
     }
 }
 
-/// Entrypoint for `--watchdog <parent_pid>`.
+/// Entry point for `--watchdog <parent_pid>`.
 pub fn run_watchdog_wait(parent_pid: u32) {
-    let h_parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
-    if !h_parent.is_null() && h_parent != INVALID_HANDLE_VALUE {
-        unsafe {
-            WaitForSingleObject(h_parent, INFINITE);
-            CloseHandle(h_parent);
-        }
-    }
+    let parent = Handle::new(unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid)
+    });
+    let clean_exit = parent.is_some_and(|p| unsafe {
+        WaitForSingleObject(p.raw(), INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(p.raw(), &mut code) != 0 && code == 0
+    });
 
-    // Parent process has exited or crashed -> guarantee DualSense is uncloaked in HidHide
-    let _ = HidHideClient::clear_session_blacklist();
-    let _ = HidHideClient::set_active(false);
+    // A clean exit already released HidHide (and restored its previous state); don't override that.
+    if !clean_exit {
+        let _ = HidHideClient::clear_session_blacklist();
+        let _ = HidHideClient::set_active(false);
+    }
 }

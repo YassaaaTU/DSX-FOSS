@@ -1,1084 +1,833 @@
-//! Minimalist Native Win32 GUI Window + System Tray (`Shell_NotifyIconW`).
-//! Features our custom embedded DualSense icon (Resource ID 1), live status cards,
-//! anti-drift deadzone selector, adaptive trigger selector, Parsec slot pinning,
-//! Steam handle eviction, 1-click brand-new PC driver installation, and GitHub release update check.
-#![allow(static_mut_refs)]
+//! Native Win32 control window and notification-area (tray) icon.
+//!
+//! The UI thread never polls: the worker posts `WM_APP_REFRESH` when its status changes, and only
+//! labels whose text changed are repainted. Slow jobs (driver install, update check, autostart) run on
+//! short-lived threads and report back with `WM_APP_JOB_DONE`, so the window never freezes.
 
 use crate::controller_manager::SharedControllerState;
 use crate::driver_setup::{install_missing_drivers, DriverHealth};
 use crate::dualsense::TriggerPreset;
-use crate::updater::{check_github_latest_release, open_url_in_browser, CURRENT_VERSION};
+use crate::installer;
+use crate::updater::{check_github_latest_release, open_url_in_browser, UpdateInfo, CURRENT_VERSION};
 use crate::vigem::EmulationTarget;
-use std::mem;
-use std::ptr;
-use std::sync::{atomic::Ordering, Arc};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE,
-    DEFAULT_CHARSET, FF_DONTCARE, FW_BOLD, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
-};
+use crate::win::wide;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::{mem, ptr};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, COLOR_BTNFACE, FW_SEMIBOLD, HBRUSH, HFONT, LOGFONTW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
-};
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PBT_APMRESUMEAUTOMATIC, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT,
-    WM_TIMER, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const WM_TRAYICON: u32 = WM_USER + 1;
-const TIMER_ID_UI_REFRESH: usize = 1;
+const CLASS_NAME: &str = "DSX_FOSS_MainWindowClass";
+/// Registered message other instances use to reach this one (see [`signal_running_instance`]).
+const CMD_MESSAGE: &str = "DSX_FOSS_Command";
+pub const CMD_SHOW: usize = 1;
+pub const CMD_QUIT: usize = 2;
 
-// Tray & GUI Command IDs
-const IDM_OPEN_GUI: usize = 1000;
-const IDM_RECLOAK_STEAM: usize = 1001;
-const IDM_MODE_X360: usize = 1002;
-const IDM_MODE_DS4: usize = 1003;
-const IDM_TOGGLE_REMOTE_PLAY: usize = 1004;
-const IDM_TRIG_OFF: usize = 1010;
-const IDM_TRIG_RIGID: usize = 1011;
-const IDM_TRIG_WEAPON: usize = 1012;
-const IDM_TRIG_GC: usize = 1013;
-const IDM_PIN_PARSEC: usize = 1020;
-const IDM_AUTOSTART: usize = 1021;
-const IDM_CHECK_UPDATES: usize = 1030;
-const IDM_EXIT: usize = 1099;
+// WM_APP range: WM_USER + n collides with dialog messages such as DM_SETDEFID under IsDialogMessage.
+const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_APP_REFRESH: u32 = WM_APP + 2;
+const WM_APP_JOB_DONE: u32 = WM_APP + 3;
 
-// GUI Child Control IDs
-const IDC_COMBO_EMULATION: usize = 2001;
-const IDC_COMBO_TRIGGERS: usize = 2002;
-const IDC_COMBO_DEADZONE: usize = 2003;
-const IDC_CHK_HIDHIDE: usize = 2004;
-const IDC_CHK_PARSEC: usize = 2005;
-const IDC_CHK_AUTOSTART: usize = 2006;
-const IDC_BTN_EVICT_STEAM: usize = 2007;
-const IDC_BTN_DRIVERS: usize = 2008;
-const IDC_BTN_HIDE_TRAY: usize = 2009;
-const IDC_BTN_QUIT: usize = 2010;
-const IDC_BTN_UPDATE: usize = 2011;
-const IDC_CHK_REMOTE_PLAY: usize = 2012;
-const IDC_BTN_REMOTE_PLAY: usize = 2013;
+const TIMER_DEVICES: usize = 1;
+const TIMER_TRAY_RETRY: usize = 2;
 
+const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const WINDOW_EX_STYLE: u32 = WS_EX_CONTROLPARENT;
+const SS_NOPREFIX: u32 = 0x0080;
+const SS_ENDELLIPSIS: u32 = 0x4000;
+
+// Tray menu commands
+const IDM_OPEN_GUI: i32 = 1000;
+const IDM_RECLOAK: i32 = 1001;
+const IDM_TOGGLE_REMOTE_PLAY: i32 = 1004;
+const IDM_MODE_BASE: i32 = 1005; // + index into EMULATION_OPTIONS
+const IDM_TRIG_BASE: i32 = 1010; // + index into TRIGGER_OPTIONS
+const IDM_PIN_PARSEC: i32 = 1020;
+const IDM_AUTOSTART: i32 = 1021;
+const IDM_CHECK_UPDATES: i32 = 1030;
+const IDM_EXIT: i32 = 1099;
+
+// Window controls
+const IDC_COMBO_EMULATION: i32 = 2001;
+const IDC_COMBO_TRIGGERS: i32 = 2002;
+const IDC_COMBO_DEADZONE: i32 = 2003;
+const IDC_CHK_HIDHIDE: i32 = 2004;
+const IDC_CHK_PARSEC: i32 = 2005;
+const IDC_CHK_AUTOSTART: i32 = 2006;
+const IDC_BTN_EVICT: i32 = 2007;
+const IDC_BTN_DRIVERS: i32 = 2008;
+const IDC_BTN_HIDE: i32 = 2009;
+const IDC_BTN_QUIT: i32 = 2010;
+const IDC_BTN_UPDATE: i32 = 2011;
+const IDC_CHK_REMOTE_PLAY: i32 = 2012;
+const IDC_BTN_REMOTE_PLAY: i32 = 2013;
+const IDC_LBL_CONTROLLER: i32 = 2020;
+const IDC_LBL_SHIELD: i32 = 2021;
+const IDC_LBL_DRIVERS: i32 = 2022;
+
+const EMULATION_OPTIONS: [(EmulationTarget, &str); 2] = [
+    (EmulationTarget::Xbox360, "Xbox 360 (universal, Steam-safe)"),
+    (EmulationTarget::DualShock4, "DualShock 4 (native gyro + touchpad)"),
+];
+const TRIGGER_OPTIONS: [(TriggerPreset, &str); 4] = [
+    (TriggerPreset::Off, "Off (standard linear travel)"),
+    (TriggerPreset::Rigid, "Rigid resistance (heavy pedal)"),
+    (TriggerPreset::WeaponClick, "Weapon click (tactile hair-trigger)"),
+    (TriggerPreset::GameCubeClick, "GameCube click (soft + bottom click)"),
+];
 const DEADZONE_OPTIONS: [(f32, &str); 6] = [
-    (0.00, "0% - Raw (No Deadzone)"),
-    (0.03, "3% - Ultra-Low"),
-    (0.05, "5% - Default (Recommended Anti-Drift)"),
-    (0.08, "8% - Medium Anti-Drift"),
-    (0.12, "12% - High Anti-Drift"),
-    (0.15, "15% - Maximum Anti-Drift"),
+    (0.00, "0% - Raw (no deadzone)"),
+    (0.03, "3% - Ultra-low"),
+    (0.05, "5% - Default (recommended anti-drift)"),
+    (0.08, "8% - Medium anti-drift"),
+    (0.12, "12% - High anti-drift"),
+    (0.15, "15% - Maximum anti-drift"),
 ];
 
-struct GuiHandles {
-    lbl_controller: HWND,
-    lbl_shield: HWND,
-    lbl_drivers: HWND,
-    combo_emulation: HWND,
-    combo_triggers: HWND,
-    combo_deadzone: HWND,
-    chk_hidhide: HWND,
-    chk_parsec: HWND,
-    chk_autostart: HWND,
-    chk_remote_play: HWND,
-    btn_remote_play: HWND,
-    btn_drivers: HWND,
-    btn_update: HWND,
-    font_normal: HFONT,
-    font_bold: HFONT,
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Group,
+    Label,
+    Status,
+    StatusBold,
+    Combo,
+    Check,
+    Button,
+    ButtonBold,
 }
 
-static mut GLOBAL_STATE: Option<Arc<SharedControllerState>> = None;
-static mut GUI_HANDLES: Option<GuiHandles> = None;
-static mut APP_ICON: HICON = ptr::null_mut();
-
-fn to_wide(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
+/// One child control, laid out in 96-DPI client coordinates and scaled to the window's DPI.
+struct Ctl {
+    id: i32,
+    kind: Kind,
+    text: &'static str,
+    rect: (i32, i32, i32, i32),
 }
 
-unsafe fn load_embedded_or_default_icon(h_instance: *mut std::ffi::c_void) -> HICON {
-    let custom = LoadIconW(h_instance, 1usize as *const u16);
-    if !custom.is_null() {
-        custom
-    } else {
-        LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+const fn ctl(id: i32, kind: Kind, text: &'static str, x: i32, y: i32, w: i32, h: i32) -> Ctl {
+    Ctl { id, kind, text, rect: (x, y, w, h) }
+}
+
+const CLIENT_SIZE: (i32, i32) = (540, 516);
+
+// Creation order is the Tab order. `&&` shows a literal `&` on buttons; labels use SS_NOPREFIX.
+const CONTROLS: [Ctl; 21] = [
+    ctl(2030, Kind::Group, "Live Controller && Driver Status", 12, 8, 516, 98),
+    ctl(IDC_LBL_CONTROLLER, Kind::StatusBold, "Controller: scanning for DualSense...", 26, 30, 488, 20),
+    ctl(IDC_LBL_SHIELD, Kind::Status, "HidHide: -", 26, 54, 488, 20),
+    ctl(IDC_LBL_DRIVERS, Kind::Status, "Drivers: checking ViGEmBus & HidHide...", 26, 78, 488, 20),
+    ctl(2031, Kind::Group, "Controller Mapping && Co-Op Settings", 12, 114, 516, 240),
+    ctl(2032, Kind::Label, "Emulated controller:", 26, 142, 160, 20),
+    ctl(IDC_COMBO_EMULATION, Kind::Combo, "", 192, 138, 322, 200),
+    ctl(2033, Kind::Label, "Adaptive triggers:", 26, 176, 160, 20),
+    ctl(IDC_COMBO_TRIGGERS, Kind::Combo, "", 192, 172, 322, 200),
+    ctl(2034, Kind::Label, "Stick deadzone:", 26, 210, 160, 20),
+    ctl(IDC_COMBO_DEADZONE, Kind::Combo, "", 192, 206, 322, 220),
+    ctl(IDC_CHK_HIDHIDE, Kind::Check, "Auto-cloak the physical DualSense in HidHide (no double input)", 26, 242, 488, 22),
+    ctl(IDC_CHK_PARSEC, Kind::Check, "Parsec couch co-op: pin the Player 1 slot (prevent slot stealing)", 26, 268, 488, 22),
+    ctl(IDC_CHK_AUTOSTART, Kind::Check, "Start DSX-FOSS minimized to the tray when I sign in", 26, 294, 488, 22),
+    ctl(IDC_CHK_REMOTE_PLAY, Kind::Check, "Auto-pause ViGEmBus for PS Remote Play (prevents its crash)", 26, 320, 488, 22),
+    ctl(IDC_BTN_REMOTE_PLAY, Kind::ButtonBold, "PS Remote Play Mode", 12, 364, 516, 32),
+    ctl(IDC_BTN_EVICT, Kind::ButtonBold, "Re-Cloak && Evict Steam Now", 12, 402, 254, 30),
+    ctl(IDC_BTN_DRIVERS, Kind::Button, "Verify / Install Drivers", 274, 402, 254, 30),
+    ctl(IDC_BTN_HIDE, Kind::Button, "Minimize to Tray", 12, 438, 254, 30),
+    ctl(IDC_BTN_QUIT, Kind::Button, "Quit && Uncloak Controller", 274, 438, 254, 30),
+    ctl(IDC_BTN_UPDATE, Kind::Button, "Check for GitHub Updates", 12, 474, 516, 30),
+];
+
+const JOB_DRIVERS: u8 = 1;
+const JOB_UPDATE: u8 = 2;
+const JOB_AUTOSTART: u8 = 4;
+
+enum Job {
+    Drivers(Result<String, String>),
+    Update(Option<UpdateInfo>),
+    Autostart(Result<(), String>),
+}
+
+/// UI-thread state. Cells only, borrowed for an instant, so message re-entrancy (MessageBox,
+/// TrackPopupMenu pump messages) can never trip a borrow.
+struct Ui {
+    font: Cell<HFONT>,
+    bold: Cell<HFONT>,
+    icon_small: Cell<HICON>,
+    icon_big: Cell<HICON>,
+    drivers: Cell<DriverHealth>,
+    autostart: Cell<bool>,
+    jobs: Cell<u8>,
+    msg_taskbar_created: Cell<u32>,
+    msg_command: Cell<u32>,
+    last_tip: RefCell<String>,
+}
+
+thread_local! {
+    static UI: Ui = const {
+        Ui {
+            font: Cell::new(ptr::null_mut()),
+            bold: Cell::new(ptr::null_mut()),
+            icon_small: Cell::new(ptr::null_mut()),
+            icon_big: Cell::new(ptr::null_mut()),
+            drivers: Cell::new(DriverHealth { vigem_installed: false, hidhide_installed: false }),
+            autostart: Cell::new(false),
+            jobs: Cell::new(0),
+            msg_taskbar_created: Cell::new(0),
+            msg_command: Cell::new(0),
+            last_tip: RefCell::new(String::new()),
+        }
+    };
+}
+
+static SHARED: OnceLock<Arc<SharedControllerState>> = OnceLock::new();
+static MAIN_HWND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn shared() -> &'static SharedControllerState {
+    SHARED.get().expect("UI used before run_gui_and_tray_loop")
+}
+
+/// Asks the UI thread to repaint the status. Callable from any thread; coalesces bursts.
+pub fn notify_ui() {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire);
+    if !hwnd.is_null()
+        && !REFRESH_PENDING.swap(true, Ordering::AcqRel)
+        && unsafe { PostMessageW(hwnd, WM_APP_REFRESH, 0, 0) } == 0
+    {
+        REFRESH_PENDING.store(false, Ordering::Release);
     }
 }
 
-pub fn run_gui_and_tray_loop(shared: Arc<SharedControllerState>, start_minimized: bool) {
+/// Sends a command (`CMD_SHOW` / `CMD_QUIT`) to an already-running instance and returns its process ID.
+pub fn signal_running_instance(cmd: usize) -> Option<u32> {
     unsafe {
-        GLOBAL_STATE = Some(shared.clone());
+        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), ptr::null());
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        AllowSetForegroundWindow(pid);
+        let msg = RegisterWindowMessageW(wide(CMD_MESSAGE).as_ptr());
+        (PostMessageW(hwnd, msg, cmd, 0) != 0).then_some(pid)
+    }
+}
 
-        let h_instance = GetModuleHandleW(ptr::null());
-        APP_ICON = load_embedded_or_default_icon(h_instance);
+pub fn run_gui_and_tray_loop(shared_state: Arc<SharedControllerState>, start_minimized: bool) {
+    let _ = SHARED.set(shared_state);
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let load_icon = |metric| {
+            let size = GetSystemMetrics(metric);
+            LoadImageW(hinst, ptr::without_provenance(1), IMAGE_ICON, size, size, LR_SHARED) as HICON
+        };
+        UI.with(|ui| {
+            ui.icon_small.set(load_icon(SM_CXSMICON));
+            ui.icon_big.set(load_icon(SM_CXICON));
+            ui.drivers.set(DriverHealth::check());
+            ui.autostart.set(installer::autostart_enabled());
+            ui.msg_taskbar_created.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+            ui.msg_command.set(RegisterWindowMessageW(wide(CMD_MESSAGE).as_ptr()));
+        });
 
-        let class_name = to_wide("DSX_FOSS_MainWindowClass");
-        let wc = WNDCLASSW {
+        let class = wide(CLASS_NAME);
+        let wc = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
-            lpfnWndProc: Some(main_wnd_proc),
+            lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
-            hInstance: h_instance,
-            hIcon: APP_ICON,
+            hInstance: hinst,
+            hIcon: UI.with(|ui| ui.icon_big.get()),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as isize as *mut std::ffi::c_void,
+            hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
             lpszMenuName: ptr::null(),
-            lpszClassName: class_name.as_ptr(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: UI.with(|ui| ui.icon_small.get()),
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
-        let title = to_wide(&format!(
-            "DSX-FOSS v{} — DualSense Controller Manager",
-            CURRENT_VERSION
-        ));
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let title = wide(&format!("DSX-FOSS v{CURRENT_VERSION} - DualSense Controller Manager"));
         let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
+            WINDOW_EX_STYLE,
+            class.as_ptr(),
             title.as_ptr(),
-            style,
+            WINDOW_STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            555,
-            550,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
             ptr::null_mut(),
             ptr::null_mut(),
-            h_instance,
+            hinst,
             ptr::null(),
         );
+        if hwnd.is_null() {
+            return;
+        }
 
-        let mut nid = build_notify_icon_data(hwnd, "DSX-FOSS: Active");
-        Shell_NotifyIconW(NIM_ADD, &nid);
-
-        SetTimer(hwnd, TIMER_ID_UI_REFRESH, 1000, None);
-
-        let drv = DriverHealth::check();
-        if !start_minimized || !drv.all_ready() {
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
+        if !start_minimized || !UI.with(|ui| ui.drivers.get()).all_ready() {
+            show_window(hwnd);
+        }
+        if installer::legacy_autostart_present() {
+            start_job(hwnd, JOB_AUTOSTART, || Job::Autostart(installer::set_autostart(true)));
         }
 
         let mut msg: MSG = mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        nid.uFlags = 0;
-        Shell_NotifyIconW(NIM_DELETE, &nid);
-        if let Some(gh) = GUI_HANDLES.take() {
-            DeleteObject(gh.font_normal);
-            DeleteObject(gh.font_bold);
-        }
-        DestroyWindow(hwnd);
-        GLOBAL_STATE = None;
-    }
-}
-
-unsafe fn build_notify_icon_data(hwnd: HWND, tooltip: &str) -> NOTIFYICONDATAW {
-    let mut nid: NOTIFYICONDATAW = mem::zeroed();
-    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = APP_ICON;
-
-    let tip_w = to_wide(tooltip);
-    let max_len = nid.szTip.len() - 1;
-    let copy_len = tip_w.len().min(max_len);
-    nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
-    nid.szTip[copy_len] = 0;
-    nid
-}
-
-unsafe fn create_gui_controls(hwnd: HWND) {
-    let h_inst = GetModuleHandleW(ptr::null());
-    let font_face = to_wide("Segoe UI");
-
-    let font_normal = CreateFontW(
-        -15,
-        0,
-        0,
-        0,
-        FW_NORMAL as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        FF_DONTCARE as u32,
-        font_face.as_ptr(),
-    );
-    let font_bold = CreateFontW(
-        -15,
-        0,
-        0,
-        0,
-        FW_BOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        FF_DONTCARE as u32,
-        font_face.as_ptr(),
-    );
-
-    let mk_ctrl = |cls: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, bold: bool| -> HWND {
-        let c = CreateWindowExW(
-            0,
-            to_wide(cls).as_ptr(),
-            to_wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
-            hwnd,
-            id as isize as HMENU,
-            h_inst,
-            ptr::null(),
-        );
-        let f = if bold { font_bold } else { font_normal };
-        SendMessageW(c, WM_SETFONT, f as WPARAM, 1);
-        c
-    };
-
-    // 1. Live Status GroupBox (Note `&&` escapes `&` in Win32 BUTTON captions)
-    mk_ctrl("BUTTON", "Live Controller && Driver Status", BS_GROUPBOX as u32, 16, 12, 506, 98, 0, true);
-    let lbl_controller = mk_ctrl("STATIC", "Controller: Scanning for DualSense...", 0, 30, 34, 478, 20, 0, true);
-    let lbl_shield = mk_ctrl("STATIC", "Cloak & Slot: Initializing HidHide & ViGEmBus...", 0, 30, 58, 478, 20, 0, false);
-    let lbl_drivers = mk_ctrl("STATIC", "System Drivers: Checking ViGEmBus & HidHide...", 0, 30, 80, 478, 20, 0, false);
-
-    // 2. Configuration GroupBox
-    mk_ctrl("BUTTON", "Controller Mapping && Co-Op Settings", BS_GROUPBOX as u32, 16, 120, 506, 238, 0, true);
-
-    mk_ctrl("STATIC", "Emulated Controller:", 0, 30, 148, 155, 22, 0, false);
-    let combo_emulation = mk_ctrl(
-        "COMBOBOX",
-        "",
-        (CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        192,
-        144,
-        312,
-        120,
-        IDC_COMBO_EMULATION,
-        false,
-    );
-    SendMessageW(
-        combo_emulation,
-        CB_ADDSTRING,
-        0,
-        to_wide("Xbox 360 (Universal & Steam Safe)").as_ptr() as LPARAM,
-    );
-    SendMessageW(
-        combo_emulation,
-        CB_ADDSTRING,
-        0,
-        to_wide("DualShock 4 (Native Gyro & Touchpad)").as_ptr() as LPARAM,
-    );
-
-    mk_ctrl("STATIC", "Adaptive Triggers:", 0, 30, 182, 155, 22, 0, false);
-    let combo_triggers = mk_ctrl(
-        "COMBOBOX",
-        "",
-        (CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        192,
-        178,
-        312,
-        140,
-        IDC_COMBO_TRIGGERS,
-        false,
-    );
-    for label in [
-        "Off (Standard Linear Travel)",
-        "Rigid Resistance (Heavy Pedal)",
-        "Weapon Click (Tactile Hair-Trigger)",
-        "GameCube Click (Soft + Bottom Click)",
-    ] {
-        SendMessageW(combo_triggers, CB_ADDSTRING, 0, to_wide(label).as_ptr() as LPARAM);
-    }
-
-    mk_ctrl("STATIC", "Stick Deadzone:", 0, 30, 216, 155, 22, 0, false);
-    let combo_deadzone = mk_ctrl(
-        "COMBOBOX",
-        "",
-        (CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        192,
-        212,
-        312,
-        160,
-        IDC_COMBO_DEADZONE,
-        false,
-    );
-    for (_, label) in DEADZONE_OPTIONS {
-        SendMessageW(combo_deadzone, CB_ADDSTRING, 0, to_wide(label).as_ptr() as LPARAM);
-    }
-
-    let chk_hidhide = mk_ctrl(
-        "BUTTON",
-        "Auto-Cloak Physical DualSense in HidHide (Zero Double-Input)",
-        (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        30,
-        248,
-        474,
-        22,
-        IDC_CHK_HIDHIDE,
-        false,
-    );
-    let chk_parsec = mk_ctrl(
-        "BUTTON",
-        "Parsec Couch Co-Op: Pin Player 1 Slot (Prevent Slot Stealing)",
-        (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        30,
-        274,
-        474,
-        22,
-        IDC_CHK_PARSEC,
-        false,
-    );
-    let chk_autostart = mk_ctrl(
-        "BUTTON",
-        "Start DSX-FOSS Minimized to System Tray with Windows",
-        (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        30,
-        300,
-        474,
-        22,
-        IDC_CHK_AUTOSTART,
-        false,
-    );
-    let chk_remote_play = mk_ctrl(
-        "BUTTON",
-        "Auto-Pause ViGEmBus for PS Remote Play (Prevent Sony Crash)",
-        (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        30,
-        326,
-        474,
-        22,
-        IDC_CHK_REMOTE_PLAY,
-        false,
-    );
-
-    // 3. Action Buttons Row 1, Row 2, Row 3
-    let btn_remote_play = mk_ctrl(
-        "BUTTON",
-        "PS Remote Play Mode (Pause ViGEmBus && Uncloak)",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        16,
-        368,
-        506,
-        30,
-        IDC_BTN_REMOTE_PLAY,
-        true,
-    );
-    mk_ctrl(
-        "BUTTON",
-        "Re-Cloak && Evict Steam Now",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        16,
-        404,
-        246,
-        28,
-        IDC_BTN_EVICT_STEAM,
-        true,
-    );
-    let btn_drivers = mk_ctrl(
-        "BUTTON",
-        "Verify / Install Drivers",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        276,
-        404,
-        246,
-        28,
-        IDC_BTN_DRIVERS,
-        false,
-    );
-    mk_ctrl(
-        "BUTTON",
-        "Minimize to Tray",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        16,
-        438,
-        246,
-        28,
-        IDC_BTN_HIDE_TRAY,
-        false,
-    );
-    mk_ctrl(
-        "BUTTON",
-        "Quit && Uncloak Controller",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        276,
-        438,
-        246,
-        28,
-        IDC_BTN_QUIT,
-        false,
-    );
-
-    // 4. Version & GitHub Release Update Button
-    let btn_update = mk_ctrl(
-        "BUTTON",
-        &format!("DSX-FOSS v{} — Check for GitHub Updates", CURRENT_VERSION),
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        16,
-        472,
-        506,
-        26,
-        IDC_BTN_UPDATE,
-        false,
-    );
-
-    GUI_HANDLES = Some(GuiHandles {
-        lbl_controller,
-        lbl_shield,
-        lbl_drivers,
-        combo_emulation,
-        combo_triggers,
-        combo_deadzone,
-        chk_hidhide,
-        chk_parsec,
-        chk_autostart,
-        chk_remote_play,
-        btn_remote_play,
-        btn_drivers,
-        btn_update,
-        font_normal,
-        font_bold,
-    });
-
-    sync_controls_from_config();
-    refresh_live_status_labels(hwnd);
-}
-
-unsafe fn sync_controls_from_config() {
-    let (Some(ref st_arc), Some(ref gh)) = (&GLOBAL_STATE, &GUI_HANDLES) else {
-        return;
-    };
-    let cfg = st_arc.config.lock().unwrap().clone();
-
-    let emu_idx = match cfg.emulation_target {
-        EmulationTarget::Xbox360 => 0usize,
-        EmulationTarget::DualShock4 => 1usize,
-    };
-    SendMessageW(gh.combo_emulation, CB_SETCURSEL, emu_idx, 0);
-
-    let trig_idx = match cfg.trigger_preset {
-        TriggerPreset::Off => 0usize,
-        TriggerPreset::Rigid => 1usize,
-        TriggerPreset::WeaponClick => 2usize,
-        TriggerPreset::GameCubeClick => 3usize,
-    };
-    SendMessageW(gh.combo_triggers, CB_SETCURSEL, trig_idx, 0);
-
-    let dz_idx = DEADZONE_OPTIONS
-        .iter()
-        .position(|(val, _)| (val - cfg.deadzone).abs() < 0.01)
-        .unwrap_or(2);
-    SendMessageW(gh.combo_deadzone, CB_SETCURSEL, dz_idx, 0);
-
-    SendMessageW(
-        gh.chk_hidhide,
-        BM_SETCHECK,
-        if cfg.auto_cloak_hidhide { 1 } else { 0 },
-        0,
-    );
-    SendMessageW(
-        gh.chk_parsec,
-        BM_SETCHECK,
-        if cfg.pin_host_slot_for_parsec { 1 } else { 0 },
-        0,
-    );
-    SendMessageW(
-        gh.chk_autostart,
-        BM_SETCHECK,
-        if is_autostart_enabled() { 1 } else { 0 },
-        0,
-    );
-    SendMessageW(
-        gh.chk_remote_play,
-        BM_SETCHECK,
-        if cfg.auto_pause_for_remote_play { 1 } else { 0 },
-        0,
-    );
-}
-
-unsafe fn refresh_live_status_labels(hwnd: HWND) {
-    let (Some(ref st_arc), Some(ref gh)) = (&GLOBAL_STATE, &GUI_HANDLES) else {
-        return;
-    };
-
-    let st = st_arc.status.lock().unwrap().clone();
-    let drv = DriverHealth::check();
-
-    let ctrl_line = format!("Controller: {}", st.status_text);
-    SetWindowTextW(gh.lbl_controller, to_wide(&ctrl_line).as_ptr());
-
-    let cloak_state = if st.hidhide_active {
-        "ACTIVE (Physical Hidden)"
-    } else {
-        "Standby (Uncloaked)"
-    };
-    let slot_state = match st.vigem_slot {
-        Some(idx) => format!("XInput Slot {} (Player {})", idx, idx + 1),
-        None if st.connected => "DualShock 4 Virtual Pad".to_string(),
-        None => "Idle".to_string(),
-    };
-    let shield_line = format!("HidHide: {}  |  Output: {}", cloak_state, slot_state);
-    SetWindowTextW(gh.lbl_shield, to_wide(&shield_line).as_ptr());
-
-    let drv_line = if st.remote_play_mode_active {
-        format!(
-            "Drivers: ViGEmBus [Paused for PS Remote Play]  |  HidHide [{}]",
-            if drv.hidhide_installed {
-                "Installed"
-            } else {
-                "MISSING - Click Install Below!"
-            }
-        )
-    } else {
-        format!(
-            "Drivers: ViGEmBus [{}]  |  HidHide [{}]",
-            if drv.vigem_installed {
-                "Installed"
-            } else {
-                "MISSING - Click Install Below!"
-            },
-            if drv.hidhide_installed {
-                "Installed"
-            } else {
-                "MISSING - Click Install Below!"
-            }
-        )
-    };
-    SetWindowTextW(gh.lbl_drivers, to_wide(&drv_line).as_ptr());
-
-    let btn_drv_label = if st.remote_play_mode_active {
-        "Drivers Ready (Paused)"
-    } else if drv.all_ready() {
-        "Drivers Ready (Verify)"
-    } else {
-        "Install Missing Drivers Now"
-    };
-    SetWindowTextW(gh.btn_drivers, to_wide(btn_drv_label).as_ptr());
-
-    let btn_rp_label = if st.remote_play_mode_active {
-        "Exit PS Remote Play Mode (Resume ViGEmBus)"
-    } else {
-        "PS Remote Play Mode (Pause ViGEmBus && Uncloak)"
-    };
-    SetWindowTextW(gh.btn_remote_play, to_wide(btn_rp_label).as_ptr());
-
-    if let Ok(upd) = st_arc.update_info.lock() {
-        if upd.update_available {
-            if let Some(ref tag) = upd.latest_tag {
-                let lbl = format!(
-                    "New Release Available: {} (Current: v{}) — Click to Download!",
-                    tag, CURRENT_VERSION
-                );
-                SetWindowTextW(gh.btn_update, to_wide(&lbl).as_ptr());
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
     }
-
-    let nid = build_notify_icon_data(hwnd, &format!("DSX-FOSS: {}", st.status_text));
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-unsafe extern "system" fn main_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let (taskbar_created, command) = UI.with(|ui| (ui.msg_taskbar_created.get(), ui.msg_command.get()));
     match msg {
         WM_CREATE => {
-            create_gui_controls(hwnd);
+            on_create(hwnd);
             0
         }
-        WM_CLOSE => {
-            if let Some(ref st_arc) = GLOBAL_STATE {
-                st_arc.running.store(false, Ordering::Relaxed);
-            }
-            PostQuitMessage(0);
+        WM_APP_REFRESH => {
+            REFRESH_PENDING.store(false, Ordering::Release);
+            refresh(hwnd);
             0
         }
         WM_TRAYICON => {
-            let event = (lparam & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP {
-                ShowWindow(hwnd, SW_SHOW);
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-            } else if event == WM_RBUTTONUP {
-                show_context_menu(hwnd);
-            }
-            0
-        }
-        WM_TIMER => {
-            if wparam == TIMER_ID_UI_REFRESH {
-                refresh_live_status_labels(hwnd);
-            }
-            0
-        }
-        WM_POWERBROADCAST => {
-            if wparam as u32 == PBT_APMRESUMEAUTOMATIC {
-                if let Some(ref st_arc) = GLOBAL_STATE {
-                    st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                }
+            match lparam as u32 & 0xFFFF {
+                WM_LBUTTONUP => show_window(hwnd),
+                WM_RBUTTONUP => show_menu(hwnd),
+                _ => {}
             }
             0
         }
         WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let notify_code = (wparam >> 16) & 0xFFFF;
-
-            if let Some(ref st_arc) = GLOBAL_STATE {
-                match id {
-                    IDM_OPEN_GUI => {
-                        sync_controls_from_config();
-                        ShowWindow(hwnd, SW_SHOW);
-                        ShowWindow(hwnd, SW_RESTORE);
-                        SetForegroundWindow(hwnd);
-                    }
-                    IDM_RECLOAK_STEAM | IDC_BTN_EVICT_STEAM => {
-                        st_arc.force_evict_bounce.store(true, Ordering::Relaxed);
-                        st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                    }
-                    IDC_BTN_DRIVERS => {
-                        match install_missing_drivers() {
-                            Ok(info) => {
-                                MessageBoxW(
-                                    hwnd,
-                                    to_wide(&info).as_ptr(),
-                                    to_wide("DSX-FOSS Driver Manager").as_ptr(),
-                                    MB_OK | MB_ICONINFORMATION,
-                                );
-                            }
-                            Err(err) => {
-                                MessageBoxW(
-                                    hwnd,
-                                    to_wide(&err).as_ptr(),
-                                    to_wide("DSX-FOSS Driver Setup Error").as_ptr(),
-                                    MB_OK | MB_ICONWARNING,
-                                );
-                            }
-                        }
-                        st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                        refresh_live_status_labels(hwnd);
-                    }
-                    IDC_BTN_UPDATE | IDM_CHECK_UPDATES => {
-                        let existing_url = st_arc
-                            .update_info
-                            .lock()
-                            .ok()
-                            .and_then(|u| if u.update_available { u.release_url.clone() } else { None });
-
-                        if let Some(url) = existing_url {
-                            open_url_in_browser(&url);
-                        } else {
-                            let repo = st_arc.config.lock().unwrap().github_repo.clone();
-                            match check_github_latest_release(&repo) {
-                                Some(info) if info.update_available => {
-                                    let tag = info.latest_tag.clone().unwrap_or_default();
-                                    let url = info.release_url.clone().unwrap_or_default();
-                                    if let Ok(mut st) = st_arc.update_info.lock() {
-                                        *st = info;
-                                    }
-                                    refresh_live_status_labels(hwnd);
-                                    open_url_in_browser(&url);
-                                    MessageBoxW(
-                                        hwnd,
-                                        to_wide(&format!(
-                                            "New version {} is available! Opening GitHub Releases page...",
-                                            tag
-                                        ))
-                                        .as_ptr(),
-                                        to_wide("DSX-FOSS Update Available").as_ptr(),
-                                        MB_OK | MB_ICONINFORMATION,
-                                    );
-                                }
-                                Some(_) => {
-                                    MessageBoxW(
-                                        hwnd,
-                                        to_wide(&format!(
-                                            "You are running the latest version (v{}).",
-                                            CURRENT_VERSION
-                                        ))
-                                        .as_ptr(),
-                                        to_wide("DSX-FOSS Update Check").as_ptr(),
-                                        MB_OK | MB_ICONINFORMATION,
-                                    );
-                                }
-                                None => {
-                                    MessageBoxW(
-                                        hwnd,
-                                        to_wide(&format!(
-                                            "Could not reach GitHub Releases for '{}' (Offline or repository not published yet).\n\nDSX-FOSS works 100% offline with zero internet required!",
-                                            repo
-                                        ))
-                                        .as_ptr(),
-                                        to_wide("DSX-FOSS Update Check").as_ptr(),
-                                        MB_OK | MB_ICONINFORMATION,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    IDC_BTN_HIDE_TRAY => {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
-                    IDM_EXIT | IDC_BTN_QUIT => {
-                        st_arc.running.store(false, Ordering::Relaxed);
-                        PostQuitMessage(0);
-                    }
-                    IDC_COMBO_EMULATION if notify_code == CBN_SELCHANGE as usize => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let sel = SendMessageW(gh.combo_emulation, CB_GETCURSEL, 0, 0);
-                            let mut cfg = st_arc.config.lock().unwrap();
-                            cfg.emulation_target = if sel == 1 {
-                                EmulationTarget::DualShock4
-                            } else {
-                                EmulationTarget::Xbox360
-                            };
-                            cfg.save();
-                            st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    IDC_COMBO_TRIGGERS if notify_code == CBN_SELCHANGE as usize => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let sel = SendMessageW(gh.combo_triggers, CB_GETCURSEL, 0, 0);
-                            let mut cfg = st_arc.config.lock().unwrap();
-                            cfg.trigger_preset = match sel {
-                                1 => TriggerPreset::Rigid,
-                                2 => TriggerPreset::WeaponClick,
-                                3 => TriggerPreset::GameCubeClick,
-                                _ => TriggerPreset::Off,
-                            };
-                            cfg.save();
-                        }
-                    }
-                    IDC_COMBO_DEADZONE if notify_code == CBN_SELCHANGE as usize => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let sel = SendMessageW(gh.combo_deadzone, CB_GETCURSEL, 0, 0) as usize;
-                            if let Some((dz, _)) = DEADZONE_OPTIONS.get(sel) {
-                                let mut cfg = st_arc.config.lock().unwrap();
-                                cfg.deadzone = *dz;
-                                cfg.save();
-                            }
-                        }
-                    }
-                    IDC_CHK_HIDHIDE => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let checked = SendMessageW(gh.chk_hidhide, BM_GETCHECK, 0, 0) != 0;
-                            let mut cfg = st_arc.config.lock().unwrap();
-                            cfg.auto_cloak_hidhide = checked;
-                            cfg.save();
-                            st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    IDC_CHK_PARSEC => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let checked = SendMessageW(gh.chk_parsec, BM_GETCHECK, 0, 0) != 0;
-                            let mut cfg = st_arc.config.lock().unwrap();
-                            cfg.pin_host_slot_for_parsec = checked;
-                            cfg.save();
-                        }
-                    }
-                    IDC_CHK_AUTOSTART => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let checked = SendMessageW(gh.chk_autostart, BM_GETCHECK, 0, 0) != 0;
-                            set_autostart_enabled(checked);
-                        }
-                    }
-                    IDC_CHK_REMOTE_PLAY => {
-                        if let Some(ref gh) = GUI_HANDLES {
-                            let checked = SendMessageW(gh.chk_remote_play, BM_GETCHECK, 0, 0) != 0;
-                            let mut cfg = st_arc.config.lock().unwrap();
-                            cfg.auto_pause_for_remote_play = checked;
-                            cfg.save();
-                            st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    IDC_BTN_REMOTE_PLAY | IDM_TOGGLE_REMOTE_PLAY => {
-                        let prev = st_arc.remote_play_manual.load(Ordering::Relaxed);
-                        st_arc.remote_play_manual.store(!prev, Ordering::Relaxed);
-                        st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                        refresh_live_status_labels(hwnd);
-                    }
-                    IDM_MODE_X360 => {
-                        let mut cfg = st_arc.config.lock().unwrap();
-                        cfg.emulation_target = EmulationTarget::Xbox360;
-                        cfg.save();
-                        drop(cfg);
-                        sync_controls_from_config();
-                        st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                    }
-                    IDM_MODE_DS4 => {
-                        let mut cfg = st_arc.config.lock().unwrap();
-                        cfg.emulation_target = EmulationTarget::DualShock4;
-                        cfg.save();
-                        drop(cfg);
-                        sync_controls_from_config();
-                        st_arc.force_reconnect.store(true, Ordering::Relaxed);
-                    }
-                    IDM_TRIG_OFF | IDM_TRIG_RIGID | IDM_TRIG_WEAPON | IDM_TRIG_GC => {
-                        let mut cfg = st_arc.config.lock().unwrap();
-                        cfg.trigger_preset = match id {
-                            IDM_TRIG_RIGID => TriggerPreset::Rigid,
-                            IDM_TRIG_WEAPON => TriggerPreset::WeaponClick,
-                            IDM_TRIG_GC => TriggerPreset::GameCubeClick,
-                            _ => TriggerPreset::Off,
-                        };
-                        cfg.save();
-                        drop(cfg);
-                        sync_controls_from_config();
-                    }
-                    IDM_PIN_PARSEC => {
-                        let mut cfg = st_arc.config.lock().unwrap();
-                        cfg.pin_host_slot_for_parsec = !cfg.pin_host_slot_for_parsec;
-                        cfg.save();
-                        drop(cfg);
-                        sync_controls_from_config();
-                    }
-                    IDM_AUTOSTART => {
-                        let enabled = is_autostart_enabled();
-                        set_autostart_enabled(!enabled);
-                        sync_controls_from_config();
-                    }
-                    _ => {}
+            on_command(hwnd, (wparam & 0xFFFF) as i32, ((wparam >> 16) & 0xFFFF) as u32);
+            0
+        }
+        WM_APP_JOB_DONE => {
+            on_job_done(hwnd, wparam as u8, *Box::from_raw(lparam as *mut Job));
+            0
+        }
+        WM_DEVICECHANGE => {
+            // Debounce: plugging one device fires a burst of these.
+            if wparam == DBT_DEVNODES_CHANGED as usize {
+                SetTimer(hwnd, TIMER_DEVICES, 400, None);
+            }
+            1
+        }
+        WM_TIMER => {
+            match wparam {
+                TIMER_DEVICES => {
+                    KillTimer(hwnd, TIMER_DEVICES);
+                    shared().notify_devices_changed();
+                    UI.with(|ui| ui.drivers.set(DriverHealth::check()));
+                    refresh(hwnd);
                 }
+                TIMER_TRAY_RETRY if tray_icon(hwnd, NIM_ADD) => {
+                    KillTimer(hwnd, TIMER_TRAY_RETRY);
+                }
+                _ => {}
             }
             0
         }
-        WM_DESTROY => {
-            if let Some(ref st_arc) = GLOBAL_STATE {
-                st_arc.running.store(false, Ordering::Relaxed);
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC as usize {
+                shared().request_reconnect(false);
             }
+            1
+        }
+        WM_DPICHANGED => {
+            apply_dpi(hwnd, (wparam & 0xFFFF) as u32, false);
+            let rc = &*(lparam as *const RECT);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            shared().shutdown();
+            MAIN_HWND.store(ptr::null_mut(), Ordering::Release);
+            tray_icon(hwnd, NIM_DELETE);
+            UI.with(|ui| {
+                DeleteObject(ui.font.replace(ptr::null_mut()));
+                DeleteObject(ui.bold.replace(ptr::null_mut()));
+            });
             PostQuitMessage(0);
+            0
+        }
+        _ if msg != 0 && msg == taskbar_created => {
+            // Explorer restarted: our icon is gone.
+            tray_icon(hwnd, NIM_ADD);
+            0
+        }
+        _ if msg != 0 && msg == command => {
+            match wparam {
+                CMD_SHOW => show_window(hwnd),
+                CMD_QUIT => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND) {
-    let Some(ref st_arc) = GLOBAL_STATE else {
-        return;
+unsafe fn on_create(hwnd: HWND) {
+    let hinst = GetModuleHandleW(ptr::null());
+    for c in &CONTROLS {
+        let (class, style) = match c.kind {
+            Kind::Group => ("BUTTON", BS_GROUPBOX as u32),
+            Kind::Label | Kind::Status | Kind::StatusBold => ("STATIC", SS_NOPREFIX | SS_ENDELLIPSIS),
+            Kind::Combo => ("COMBOBOX", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP),
+            Kind::Check => ("BUTTON", BS_AUTOCHECKBOX as u32 | WS_TABSTOP),
+            Kind::Button | Kind::ButtonBold => ("BUTTON", BS_PUSHBUTTON as u32 | WS_TABSTOP),
+        };
+        CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(c.text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            c.id as isize as HMENU,
+            hinst,
+            ptr::null(),
+        );
+    }
+    let fill = |id: i32, items: &mut dyn Iterator<Item = &str>| {
+        let combo = GetDlgItem(hwnd, id);
+        for item in items {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM);
+        }
     };
+    fill(IDC_COMBO_EMULATION, &mut EMULATION_OPTIONS.iter().map(|o| o.1));
+    fill(IDC_COMBO_TRIGGERS, &mut TRIGGER_OPTIONS.iter().map(|o| o.1));
+    fill(IDC_COMBO_DEADZONE, &mut DEADZONE_OPTIONS.iter().map(|o| o.1));
 
-    let hmenu: HMENU = CreatePopupMenu();
-    if hmenu.is_null() {
+    apply_dpi(hwnd, GetDpiForWindow(hwnd), true);
+
+    // The app usually runs elevated; let Explorer and non-elevated instances still reach us (UIPI).
+    UI.with(|ui| {
+        for m in [ui.msg_taskbar_created.get(), ui.msg_command.get()] {
+            ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, ptr::null_mut());
+        }
+    });
+    MAIN_HWND.store(hwnd, Ordering::Release);
+    if !tray_icon(hwnd, NIM_ADD) {
+        // Explorer is not ready yet (early sign-in): keep trying.
+        SetTimer(hwnd, TIMER_TRAY_RETRY, 2000, None);
+    }
+    sync_controls(hwnd);
+    refresh(hwnd);
+}
+
+/// Creates DPI-scaled fonts from the system message font and lays the controls out for `dpi`.
+unsafe fn apply_dpi(hwnd: HWND, dpi: u32, resize_window: bool) {
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let scale = |v: i32| v * dpi as i32 / 96;
+
+    let mut ncm: NONCLIENTMETRICSW = mem::zeroed();
+    ncm.cbSize = mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    let mut lf: LOGFONTW =
+        if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &mut ncm as *mut _ as *mut c_void, 0, dpi) != 0 {
+            ncm.lfMessageFont
+        } else {
+            let mut lf: LOGFONTW = mem::zeroed();
+            lf.lfHeight = -scale(12);
+            for (dst, src) in lf.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+                *dst = src;
+            }
+            lf
+        };
+    let font = CreateFontIndirectW(&lf);
+    lf.lfWeight = FW_SEMIBOLD as i32;
+    let bold = CreateFontIndirectW(&lf);
+
+    for c in &CONTROLS {
+        let h = GetDlgItem(hwnd, c.id);
+        let (x, y, w, ht) = c.rect;
+        MoveWindow(h, scale(x), scale(y), scale(w), scale(ht), 1);
+        let f = if matches!(c.kind, Kind::Group | Kind::StatusBold | Kind::ButtonBold) { bold } else { font };
+        SendMessageW(h, WM_SETFONT, f as WPARAM, 1);
+    }
+    UI.with(|ui| {
+        DeleteObject(ui.font.replace(font));
+        DeleteObject(ui.bold.replace(bold));
+    });
+
+    if resize_window {
+        let mut rc = RECT { left: 0, top: 0, right: scale(CLIENT_SIZE.0), bottom: scale(CLIENT_SIZE.1) };
+        AdjustWindowRectExForDpi(&mut rc, WINDOW_STYLE, 0, WINDOW_EX_STYLE, dpi);
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Adds, updates or removes the notification-area icon. Returns `false` if Explorer refused.
+unsafe fn tray_icon(hwnd: HWND, action: u32) -> bool {
+    let mut nid: NOTIFYICONDATAW = mem::zeroed();
+    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    if action != NIM_DELETE {
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = UI.with(|ui| ui.icon_small.get());
+        let tip = UI.with(|ui| ui.last_tip.borrow().clone());
+        let tip = if tip.is_empty() { "DSX-FOSS".to_string() } else { tip };
+        for (dst, src) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+            *dst = src;
+        }
+    }
+    Shell_NotifyIconW(action, &nid) != 0
+}
+
+unsafe fn show_window(hwnd: HWND) {
+    sync_controls(hwnd);
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
+    SetForegroundWindow(hwnd);
+    refresh(hwnd);
+}
+
+/// Sets a control's text only if it differs, so unchanged labels never flicker or repaint.
+unsafe fn set_text(hwnd: HWND, id: i32, text: &str) {
+    let h = GetDlgItem(hwnd, id);
+    let new = wide(text);
+    let mut cur = [0u16; 512];
+    let n = GetWindowTextW(h, cur.as_mut_ptr(), cur.len() as i32).max(0) as usize;
+    if cur[..n] != new[..new.len() - 1] {
+        SetWindowTextW(h, new.as_ptr());
+    }
+}
+
+unsafe fn is_checked(hwnd: HWND, id: i32) -> bool {
+    SendMessageW(GetDlgItem(hwnd, id), BM_GETCHECK, 0, 0) != 0
+}
+
+unsafe fn set_checked(hwnd: HWND, id: i32, on: bool) {
+    SendMessageW(GetDlgItem(hwnd, id), BM_SETCHECK, on as usize, 0);
+}
+
+/// Copies the settings into the controls.
+unsafe fn sync_controls(hwnd: HWND) {
+    let cfg = shared().config();
+    let select = |id: i32, index: usize| {
+        SendMessageW(GetDlgItem(hwnd, id), CB_SETCURSEL, index, 0);
+    };
+    select(IDC_COMBO_EMULATION, EMULATION_OPTIONS.iter().position(|o| o.0 == cfg.emulation_target).unwrap_or(0));
+    select(IDC_COMBO_TRIGGERS, TRIGGER_OPTIONS.iter().position(|o| o.0 == cfg.trigger_preset).unwrap_or(0));
+    let nearest = DEADZONE_OPTIONS
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 .0 - cfg.deadzone).abs().total_cmp(&(b.1 .0 - cfg.deadzone).abs()))
+        .map_or(2, |(i, _)| i);
+    select(IDC_COMBO_DEADZONE, nearest);
+    set_checked(hwnd, IDC_CHK_HIDHIDE, cfg.auto_cloak_hidhide);
+    set_checked(hwnd, IDC_CHK_PARSEC, cfg.pin_host_slot_for_parsec);
+    set_checked(hwnd, IDC_CHK_REMOTE_PLAY, cfg.auto_pause_for_remote_play);
+    set_checked(hwnd, IDC_CHK_AUTOSTART, UI.with(|ui| ui.autostart.get()));
+}
+
+/// Repaints the status labels and the tray tooltip from the worker's latest status.
+unsafe fn refresh(hwnd: HWND) {
+    let shared = shared();
+    let st = shared.status();
+
+    let tip = format!("DSX-FOSS: {}", st.status_text);
+    let tip_changed = UI.with(|ui| {
+        let mut last = ui.last_tip.borrow_mut();
+        (*last != tip).then(|| *last = tip).is_some()
+    });
+    if tip_changed {
+        tray_icon(hwnd, NIM_MODIFY);
+    }
+    if IsWindowVisible(hwnd) == 0 {
         return;
     }
 
-    let status_line = {
-        let st = st_arc.status.lock().unwrap();
-        st.status_text.clone()
+    let (drv, jobs) = UI.with(|ui| (ui.drivers.get(), ui.jobs.get()));
+    let rp = st.remote_play_mode_active || shared.remote_play_manual();
+
+    set_text(hwnd, IDC_LBL_CONTROLLER, &format!("Controller: {}", st.status_text));
+    let cloak = if st.hidhide_active { "ACTIVE (physical pad hidden)" } else { "Standby (not cloaking)" };
+    let output = match st.vigem_slot {
+        Some(i) => format!("XInput slot {i} (Player {})", i + 1),
+        None if st.connected => "DualShock 4 virtual pad".into(),
+        None => "Idle".into(),
     };
-    let cfg = st_arc.config.lock().unwrap().clone();
+    set_text(hwnd, IDC_LBL_SHIELD, &format!("HidHide: {cloak}   |   Output: {output}"));
+    let state = |ok: bool| if ok { "Installed" } else { "MISSING - install below" };
+    let vigem = if st.remote_play_mode_active { "Paused for PS Remote Play" } else { state(drv.vigem_installed) };
+    set_text(
+        hwnd,
+        IDC_LBL_DRIVERS,
+        &format!("Drivers: ViGEmBus [{vigem}]   |   HidHide [{}]", state(drv.hidhide_installed)),
+    );
 
-    AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, to_wide(&status_line).as_ptr());
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(
-        hmenu,
-        MF_STRING,
-        IDM_OPEN_GUI,
-        to_wide("Open DSX-FOSS Control Window").as_ptr(),
-    );
-    AppendMenuW(
-        hmenu,
-        MF_STRING,
-        IDM_RECLOAK_STEAM,
-        to_wide("Re-Cloak & Evict Steam Handle Now").as_ptr(),
-    );
-    let rp_active = {
-        let st = st_arc.status.lock().unwrap();
-        st.remote_play_mode_active || st_arc.remote_play_manual.load(Ordering::Relaxed)
+    let drivers_label = if jobs & JOB_DRIVERS != 0 {
+        "Installing drivers..."
+    } else if st.remote_play_mode_active {
+        "Drivers Ready (Paused)"
+    } else if drv.all_ready() {
+        "Drivers Ready (Verify)"
+    } else {
+        "Install Missing Drivers Now"
     };
-    let rp_flags = MF_STRING | if rp_active { MF_CHECKED } else { MF_UNCHECKED };
-    AppendMenuW(
-        hmenu,
-        rp_flags,
-        IDM_TOGGLE_REMOTE_PLAY,
-        to_wide("PS Remote Play Mode (Pause ViGEmBus)").as_ptr(),
+    set_text(hwnd, IDC_BTN_DRIVERS, drivers_label);
+    set_text(
+        hwnd,
+        IDC_BTN_REMOTE_PLAY,
+        if rp { "Exit PS Remote Play Mode (Resume ViGEmBus)" } else { "PS Remote Play Mode (Pause ViGEmBus && Uncloak)" },
     );
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
 
-    let x360_flags = MF_STRING
-        | if cfg.emulation_target == EmulationTarget::Xbox360 {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    let ds4_flags = MF_STRING
-        | if cfg.emulation_target == EmulationTarget::DualShock4 {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    AppendMenuW(
-        hmenu,
-        x360_flags,
-        IDM_MODE_X360,
-        to_wide("Emulate: Xbox 360 (Best Compatibility)").as_ptr(),
-    );
-    AppendMenuW(
-        hmenu,
-        ds4_flags,
-        IDM_MODE_DS4,
-        to_wide("Emulate: DualShock 4 (Gyro & Touchpad)").as_ptr(),
-    );
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+    let update = shared.update_info();
+    let update_label = match (&update.latest_tag, update.update_available) {
+        (Some(tag), true) => format!("New release {tag} available (you have v{CURRENT_VERSION}) - click to download"),
+        _ if jobs & JOB_UPDATE != 0 => "Checking GitHub for updates...".into(),
+        _ => format!("DSX-FOSS v{CURRENT_VERSION} - Check for GitHub Updates"),
+    };
+    set_text(hwnd, IDC_BTN_UPDATE, &update_label);
+}
 
-    let trig_items = [
-        (TriggerPreset::Off, IDM_TRIG_OFF, "Triggers: Off (Standard)"),
-        (TriggerPreset::Rigid, IDM_TRIG_RIGID, "Triggers: Rigid Resistance"),
-        (
-            TriggerPreset::WeaponClick,
-            IDM_TRIG_WEAPON,
-            "Triggers: Weapon Hair-Trigger",
-        ),
-        (
-            TriggerPreset::GameCubeClick,
-            IDM_TRIG_GC,
-            "Triggers: GameCube Tactile Click",
-        ),
-    ];
-    for (preset, id, label) in trig_items {
-        let flags = MF_STRING
-            | if cfg.trigger_preset == preset {
-                MF_CHECKED
+unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
+    let shared = shared();
+    match id {
+        IDM_OPEN_GUI => show_window(hwnd),
+        IDM_RECLOAK | IDC_BTN_EVICT => shared.request_reconnect(true),
+        IDC_BTN_DRIVERS => {
+            if start_job(hwnd, JOB_DRIVERS, || Job::Drivers(install_missing_drivers())) {
+                EnableWindow(GetDlgItem(hwnd, IDC_BTN_DRIVERS), 0);
+                refresh(hwnd);
+            }
+        }
+        IDC_BTN_UPDATE | IDM_CHECK_UPDATES => {
+            let info = shared.update_info();
+            match info.release_url.filter(|_| info.update_available) {
+                Some(url) => open_url_in_browser(&url),
+                None => {
+                    let repo = shared.config().github_repo;
+                    if start_job(hwnd, JOB_UPDATE, move || Job::Update(check_github_latest_release(&repo))) {
+                        refresh(hwnd);
+                    }
+                }
+            }
+        }
+        IDC_BTN_HIDE | IDCANCEL => {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        IDM_EXIT | IDC_BTN_QUIT => {
+            DestroyWindow(hwnd);
+        }
+        IDC_COMBO_EMULATION | IDC_COMBO_TRIGGERS | IDC_COMBO_DEADZONE if code == CBN_SELCHANGE => {
+            let sel = SendMessageW(GetDlgItem(hwnd, id), CB_GETCURSEL, 0, 0);
+            let Ok(sel) = usize::try_from(sel) else { return };
+            shared.update_config(|c| match id {
+                IDC_COMBO_EMULATION => c.emulation_target = EMULATION_OPTIONS.get(sel).map_or(c.emulation_target, |o| o.0),
+                IDC_COMBO_TRIGGERS => c.trigger_preset = TRIGGER_OPTIONS.get(sel).map_or(c.trigger_preset, |o| o.0),
+                _ => c.deadzone = DEADZONE_OPTIONS.get(sel).map_or(c.deadzone, |o| o.0),
+            });
+        }
+        IDC_CHK_HIDHIDE => {
+            let on = is_checked(hwnd, id);
+            shared.update_config(|c| c.auto_cloak_hidhide = on);
+        }
+        IDC_CHK_PARSEC => {
+            let on = is_checked(hwnd, id);
+            shared.update_config(|c| c.pin_host_slot_for_parsec = on);
+        }
+        IDC_CHK_REMOTE_PLAY => {
+            let on = is_checked(hwnd, id);
+            shared.update_config(|c| c.auto_pause_for_remote_play = on);
+        }
+        IDC_CHK_AUTOSTART | IDM_AUTOSTART => {
+            let enable = if id == IDM_AUTOSTART { !UI.with(|ui| ui.autostart.get()) } else { is_checked(hwnd, id) };
+            if !start_job(hwnd, JOB_AUTOSTART, move || Job::Autostart(installer::set_autostart(enable))) {
+                sync_controls(hwnd);
+            }
+        }
+        IDC_BTN_REMOTE_PLAY | IDM_TOGGLE_REMOTE_PLAY => {
+            // "Exit" always clears the manual request; auto-pause keeps the mode on while Remote Play runs.
+            let active = shared.status().remote_play_mode_active || shared.remote_play_manual();
+            shared.set_remote_play_manual(!active);
+            shared.request_reconnect(false);
+            refresh(hwnd);
+        }
+        IDM_PIN_PARSEC => {
+            shared.update_config(|c| c.pin_host_slot_for_parsec = !c.pin_host_slot_for_parsec);
+            sync_controls(hwnd);
+        }
+        _ if (IDM_MODE_BASE..IDM_MODE_BASE + EMULATION_OPTIONS.len() as i32).contains(&id) => {
+            let target = EMULATION_OPTIONS[(id - IDM_MODE_BASE) as usize].0;
+            shared.update_config(|c| c.emulation_target = target);
+            sync_controls(hwnd);
+        }
+        _ if (IDM_TRIG_BASE..IDM_TRIG_BASE + TRIGGER_OPTIONS.len() as i32).contains(&id) => {
+            let preset = TRIGGER_OPTIONS[(id - IDM_TRIG_BASE) as usize].0;
+            shared.update_config(|c| c.trigger_preset = preset);
+            sync_controls(hwnd);
+        }
+        _ => {}
+    }
+}
+
+/// Runs `work` on a background thread; its result comes back as `WM_APP_JOB_DONE`.
+/// Returns `false` if the same kind of job is already running.
+fn start_job(hwnd: HWND, bit: u8, work: impl FnOnce() -> Job + Send + 'static) -> bool {
+    if UI.with(|ui| ui.jobs.get()) & bit != 0 {
+        return false;
+    }
+    let target = hwnd as usize;
+    let spawned = std::thread::Builder::new().name("dsx-job".into()).spawn(move || {
+        let job = Box::into_raw(Box::new(work()));
+        if unsafe { PostMessageW(target as HWND, WM_APP_JOB_DONE, bit as WPARAM, job as LPARAM) } == 0 {
+            drop(unsafe { Box::from_raw(job) });
+        }
+    });
+    if spawned.is_ok() {
+        UI.with(|ui| ui.jobs.set(ui.jobs.get() | bit));
+    }
+    spawned.is_ok()
+}
+
+unsafe fn on_job_done(hwnd: HWND, bit: u8, job: Job) {
+    UI.with(|ui| ui.jobs.set(ui.jobs.get() & !bit));
+    let shared = shared();
+    match job {
+        Job::Drivers(result) => {
+            UI.with(|ui| ui.drivers.set(DriverHealth::check()));
+            shared.notify_devices_changed();
+            EnableWindow(GetDlgItem(hwnd, IDC_BTN_DRIVERS), 1);
+            refresh(hwnd);
+            match result {
+                Ok(text) => message(hwnd, &text, "DSX-FOSS Driver Manager", false),
+                Err(text) => message(hwnd, &text, "DSX-FOSS Driver Setup Error", true),
+            }
+        }
+        Job::Update(None) => {
+            refresh(hwnd);
+            let repo = shared.config().github_repo;
+            message(
+                hwnd,
+                &format!(
+                    "Could not reach GitHub Releases for '{repo}' (offline, or nothing published yet).\n\n\
+                     DSX-FOSS works fully offline; no internet connection is required."
+                ),
+                "DSX-FOSS Update Check",
+                false,
+            );
+        }
+        Job::Update(Some(info)) => {
+            let (available, tag, url) = (info.update_available, info.latest_tag.clone(), info.release_url.clone());
+            shared.set_update_info(info);
+            refresh(hwnd);
+            if available {
+                if let Some(url) = url {
+                    open_url_in_browser(&url);
+                }
+                let tag = tag.unwrap_or_default();
+                message(hwnd, &format!("Version {tag} is available. Opening the GitHub release page..."), "DSX-FOSS Update Available", false);
             } else {
-                MF_UNCHECKED
-            };
-        AppendMenuW(hmenu, flags, id, to_wide(label).as_ptr());
+                message(hwnd, &format!("You are running the latest version (v{CURRENT_VERSION})."), "DSX-FOSS Update Check", false);
+            }
+        }
+        Job::Autostart(result) => {
+            UI.with(|ui| ui.autostart.set(installer::autostart_enabled()));
+            sync_controls(hwnd);
+            if let Err(text) = result {
+                message(hwnd, &text, "DSX-FOSS Autostart", true);
+            }
+        }
     }
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+}
 
-    let parsec_flags = MF_STRING
-        | if cfg.pin_host_slot_for_parsec {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    AppendMenuW(
-        hmenu,
-        parsec_flags,
-        IDM_PIN_PARSEC,
-        to_wide("Parsec Co-Op: Pin Player 1 Slot").as_ptr(),
-    );
+unsafe fn message(hwnd: HWND, text: &str, title: &str, warning: bool) {
+    let icon = if warning { MB_ICONWARNING } else { MB_ICONINFORMATION };
+    MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), MB_OK | icon | MB_SETFOREGROUND);
+}
 
-    let autostart_flags = MF_STRING
-        | if is_autostart_enabled() {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    AppendMenuW(
-        hmenu,
-        autostart_flags,
+unsafe fn show_menu(hwnd: HWND) {
+    let shared = shared();
+    let cfg = shared.config();
+    let st = shared.status();
+    let (autostart, jobs) = UI.with(|ui| (ui.autostart.get(), ui.jobs.get()));
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let add = |flags: u32, id: i32, text: &str| {
+        AppendMenuW(menu, flags, id as usize, wide(text).as_ptr());
+    };
+    let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+    let separator = || {
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    };
+
+    add(MF_STRING | MF_GRAYED, 0, &st.status_text.replace('&', "&&"));
+    separator();
+    add(MF_STRING, IDM_OPEN_GUI, "Open DSX-FOSS Control Window");
+    SetMenuDefaultItem(menu, IDM_OPEN_GUI as u32, 0);
+    add(MF_STRING, IDM_RECLOAK, "Re-Cloak && Evict Steam Handle Now");
+    add(check(st.remote_play_mode_active || shared.remote_play_manual()), IDM_TOGGLE_REMOTE_PLAY, "PS Remote Play Mode (Pause ViGEmBus)");
+    separator();
+    for (i, (target, label)) in EMULATION_OPTIONS.iter().enumerate() {
+        add(check(cfg.emulation_target == *target), IDM_MODE_BASE + i as i32, &format!("Emulate: {label}"));
+    }
+    separator();
+    for (i, (preset, label)) in TRIGGER_OPTIONS.iter().enumerate() {
+        add(check(cfg.trigger_preset == *preset), IDM_TRIG_BASE + i as i32, &format!("Triggers: {label}"));
+    }
+    separator();
+    add(check(cfg.pin_host_slot_for_parsec), IDM_PIN_PARSEC, "Parsec Co-Op: Pin Player 1 Slot");
+    add(
+        check(autostart) | if jobs & JOB_AUTOSTART != 0 { MF_GRAYED } else { 0 },
         IDM_AUTOSTART,
-        to_wide("Start with Windows").as_ptr(),
+        "Start with Windows",
     );
-    AppendMenuW(
-        hmenu,
-        MF_STRING,
-        IDM_CHECK_UPDATES,
-        to_wide(&format!("Check for Updates (v{})", CURRENT_VERSION)).as_ptr(),
-    );
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-
-    AppendMenuW(
-        hmenu,
-        MF_STRING,
-        IDM_EXIT,
-        to_wide("Quit & Uncloak Controller").as_ptr(),
-    );
+    add(MF_STRING, IDM_CHECK_UPDATES, &format!("Check for Updates (v{CURRENT_VERSION})"));
+    separator();
+    add(MF_STRING, IDM_EXIT, "Quit && Uncloak Controller");
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
+    // Required so the menu closes when the user clicks elsewhere (KB135788).
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(
-        hmenu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        ptr::null(),
-    );
-    DestroyMenu(hmenu);
-}
-
-const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE_NAME: &str = "DSX-FOSS";
-
-fn is_autostart_enabled() -> bool {
-    unsafe {
-        let mut hkey = ptr::null_mut();
-        let subkey = to_wide(RUN_KEY_PATH);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return false;
-        }
-        let val_name = to_wide(RUN_VALUE_NAME);
-        let mut data_len = 0u32;
-        let exists = RegQueryValueExW(
-            hkey,
-            val_name.as_ptr(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut data_len,
-        ) == 0;
-        RegCloseKey(hkey);
-        exists
-    }
-}
-
-pub fn set_autostart_enabled(enable: bool) {
-    unsafe {
-        let mut hkey = ptr::null_mut();
-        let subkey = to_wide(RUN_KEY_PATH);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
-            return;
-        }
-        let val_name = to_wide(RUN_VALUE_NAME);
-        if enable {
-            if let Ok(exe) = std::env::current_exe() {
-                let quoted = format!("\"{}\" --minimized", exe.to_string_lossy());
-                let data_w = to_wide(&quoted);
-                let _ = RegSetValueExW(
-                    hkey,
-                    val_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    data_w.as_ptr() as *const u8,
-                    (data_w.len() * 2) as u32,
-                );
-            }
-        } else {
-            let _ = RegDeleteValueW(hkey, val_name.as_ptr());
-        }
-        RegCloseKey(hkey);
-    }
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
 }

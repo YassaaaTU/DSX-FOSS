@@ -3,26 +3,26 @@
 //! Gyro, Accelerometer, and Touchpad) based on `nefarius/ViGEmClient/include/ViGEm/km/BusShared.h`.
 
 use crate::dualsense::DualSenseState;
+use crate::pnp::DevInfoSet;
+use crate::win::{wide, Event, Handle};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
-use std::mem;
-use std::ptr;
+use std::time::{Duration, Instant};
+use std::{mem, ptr};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{DIGCF_DEVICEINTERFACE, DIGCF_PRESENT};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ,
+    GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+
+/// If arming the force-feedback request fails, wait this long before trying again.
+const NOTIFY_REARM_BACKOFF: Duration = Duration::from_secs(1);
 
 pub const GUID_DEVINTERFACE_BUSENUM_VIGEM: GUID = GUID {
     data1: 0x96E42B22,
@@ -285,6 +285,8 @@ impl DS4ReportEx {
         r.b_trigger_l = ds.l2;
         r.b_trigger_r = ds.r2;
 
+        // DualSense IMU ticks are 0.33 µs, DS4 ticks 5.33 µs: games integrate gyro over this clock.
+        r.w_timestamp = (ds.sensor_timestamp >> 4) as u16;
         r.w_gyro_x = ds.gyro_pitch;
         r.w_gyro_y = ds.gyro_yaw;
         r.w_gyro_z = ds.gyro_roll;
@@ -390,29 +392,32 @@ pub struct ForceFeedbackEvent {
 }
 
 pub struct VirtualController {
-    bus_handle: HANDLE,
-    io_event: HANDLE,
+    // `Drop` cancels the in-flight notification and waits for it before any field is released:
+    // the kernel writes into `notify_overlapped` and the notify buffers on completion.
+    bus: Handle,
+    io_event: Event,
+    notify_event: Event,
     notify_overlapped: Box<OVERLAPPED>,
     xusb_notify_buf: Box<XUsbRequestNotification>,
     ds4_notify_buf: Box<DS4RequestNotification>,
     notify_pending: bool,
+    notify_retry_at: Option<Instant>,
     serial_no: u32,
     target_type: EmulationTarget,
     ds4_packet_counter: u8,
+    last_xusb: Option<XUsbReport>,
 }
 
+// SAFETY: the raw OVERLAPPED/handles are owned exclusively by this value and only used through `&mut self`.
 unsafe impl Send for VirtualController {}
 
 impl VirtualController {
     /// Discovers the ViGEmBus device interface (`GUID_DEVINTERFACE_BUSENUM_VIGEM`) and connects.
     pub fn connect_and_plug(target_type: EmulationTarget) -> Result<Self, String> {
         let bus_path = Self::find_vigem_bus_path()?;
-        let mut path_w: Vec<u16> = bus_path.encode_utf16().collect();
-        path_w.push(0);
-
-        let bus_handle = unsafe {
+        let bus = Handle::new(unsafe {
             CreateFileW(
-                path_w.as_ptr(),
+                wide(&bus_path).as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 ptr::null(),
@@ -420,23 +425,19 @@ impl VirtualController {
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                 ptr::null_mut(),
             )
+        })
+        .ok_or_else(|| format!("Failed to open ViGEmBus device handle (error {})", unsafe { GetLastError() }))?;
+
+        let (Some(io_event), Some(notify_event)) = (Event::new(false), Event::new(true)) else {
+            return Err("Failed to create ViGEmBus I/O events".into());
         };
-        if bus_handle == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "Failed to open ViGEmBus device handle (error {})",
-                unsafe { GetLastError() }
-            ));
-        }
-
-        let io_event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
-        let notify_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-
         let mut notify_overlapped: Box<OVERLAPPED> = Box::new(unsafe { mem::zeroed() });
-        notify_overlapped.hEvent = notify_event;
+        notify_overlapped.hEvent = notify_event.raw();
 
         let mut vc = Self {
-            bus_handle,
+            bus,
             io_event,
+            notify_event,
             notify_overlapped,
             xusb_notify_buf: Box::new(XUsbRequestNotification {
                 size: mem::size_of::<XUsbRequestNotification>() as u32,
@@ -455,9 +456,11 @@ impl VirtualController {
                 lightbar_b: 0,
             }),
             notify_pending: false,
+            notify_retry_at: None,
             serial_no: 0,
             target_type,
             ds4_packet_counter: 0,
+            last_xusb: None,
         };
 
         // 1. Check ViGEmBus version
@@ -532,85 +535,10 @@ impl VirtualController {
     }
 
     fn find_vigem_bus_path() -> Result<String, String> {
-        let dev_info = unsafe {
-            SetupDiGetClassDevsW(
-                &GUID_DEVINTERFACE_BUSENUM_VIGEM,
-                ptr::null(),
-                ptr::null_mut(),
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            )
-        };
-        if dev_info == INVALID_HANDLE_VALUE as isize {
-            return Err("SetupDiGetClassDevsW failed for ViGEmBus".into());
-        }
-
-        let mut iface_data: SP_DEVICE_INTERFACE_DATA = unsafe { mem::zeroed() };
-        iface_data.cbSize = mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-
-        let ok = unsafe {
-            SetupDiEnumDeviceInterfaces(
-                dev_info,
-                ptr::null(),
-                &GUID_DEVINTERFACE_BUSENUM_VIGEM,
-                0,
-                &mut iface_data,
-            )
-        };
-        if ok == 0 {
-            unsafe {
-                SetupDiDestroyDeviceInfoList(dev_info);
-            }
-            return Err("ViGEmBus driver interface not found. Please install ViGEmBus v1.22.0.".into());
-        }
-
-        let mut required_size: u32 = 0;
-        unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
-                dev_info,
-                &iface_data,
-                ptr::null_mut(),
-                0,
-                &mut required_size,
-                ptr::null_mut(),
-            );
-        }
-
-        let mut detail_buf = vec![0u8; required_size as usize];
-        let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-        unsafe {
-            // On 64-bit Windows, cbSize of SP_DEVICE_INTERFACE_DETAIL_DATA_W is 8
-            (*detail_ptr).cbSize = mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-        }
-
-        let ok = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
-                dev_info,
-                &iface_data,
-                detail_ptr,
-                required_size,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        unsafe {
-            SetupDiDestroyDeviceInfoList(dev_info);
-        }
-        if ok == 0 {
-            return Err("SetupDiGetDeviceInterfaceDetailW failed for ViGEmBus".into());
-        }
-
-        // DevicePath starts at byte offset 4 (two u16s into the struct)
-        let path_u16_slice = unsafe {
-            std::slice::from_raw_parts(
-                ptr::addr_of!((*detail_ptr).DevicePath) as *const u16,
-                ((required_size as usize) - 4) / 2,
-            )
-        };
-        let end = path_u16_slice
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(path_u16_slice.len());
-        Ok(String::from_utf16_lossy(&path_u16_slice[..end]))
+        DevInfoSet::new(Some(&GUID_DEVINTERFACE_BUSENUM_VIGEM), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+            .and_then(|set| set.interfaces(&GUID_DEVINTERFACE_BUSENUM_VIGEM).next())
+            .map(|(path, _)| path)
+            .ok_or_else(|| "ViGEmBus driver interface not found. Please install ViGEmBus v1.22.0.".into())
     }
 
     fn sync_ioctl(
@@ -622,12 +550,12 @@ impl VirtualController {
         out_size: u32,
     ) -> Result<u32, String> {
         let mut overlapped: OVERLAPPED = unsafe { mem::zeroed() };
-        overlapped.hEvent = self.io_event;
+        overlapped.hEvent = self.io_event.raw();
         let mut transferred: u32 = 0;
 
         let res = unsafe {
             DeviceIoControl(
-                self.bus_handle,
+                self.bus.raw(),
                 ioctl,
                 in_ptr,
                 in_size,
@@ -644,9 +572,8 @@ impl VirtualController {
             }
         }
 
-        let ok = unsafe {
-            GetOverlappedResult(self.bus_handle, &overlapped, &mut transferred, 1)
-        };
+        // bWait = TRUE: `overlapped` lives on this stack frame, so never return while it is in flight.
+        let ok = unsafe { GetOverlappedResult(self.bus.raw(), &overlapped, &mut transferred, 1) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
             // In ViGEmBus `Ds4Pdo.cpp` / `XusbPdo.cpp`, `WdfIoQueueRetrieveNextRequest(_PendingUsbInRequests)`
@@ -696,10 +623,16 @@ impl VirtualController {
     pub fn update_from_dualsense(&mut self, state: &DualSenseState, deadzone: f32) -> Result<(), String> {
         match self.target_type {
             EmulationTarget::Xbox360 => {
+                let report = XUsbReport::from_dualsense(state, deadzone);
+                // The DualSense streams ~250 reports/s even when untouched; XInput only needs changes
+                // (a real Xbox 360 pad behaves the same), so skip identical kernel round-trips.
+                if self.last_xusb == Some(report) {
+                    return Ok(());
+                }
                 let mut req = XUsbSubmitReport {
                     size: mem::size_of::<XUsbSubmitReport>() as u32,
                     serial_no: self.serial_no,
-                    report: XUsbReport::from_dualsense(state, deadzone),
+                    report,
                 };
                 self.sync_ioctl(
                     IOCTL_XUSB_SUBMIT_REPORT,
@@ -708,6 +641,7 @@ impl VirtualController {
                     ptr::null_mut(),
                     0,
                 )?;
+                self.last_xusb = Some(report);
             }
             EmulationTarget::DualShock4 => {
                 self.ds4_packet_counter = self.ds4_packet_counter.wrapping_add(1);
@@ -728,51 +662,47 @@ impl VirtualController {
         Ok(())
     }
 
+    /// Queues the asynchronous force-feedback request. Only marks it pending if the driver accepted it;
+    /// on failure, re-arming is retried after a back-off instead of on every input report.
     fn arm_notification(&mut self) {
         if self.notify_pending || self.serial_no == 0 {
             return;
         }
-        let mut transferred = 0u32;
-        match self.target_type {
+        if self.notify_retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let (ioctl, buf, size) = match self.target_type {
             EmulationTarget::Xbox360 => {
-                self.xusb_notify_buf.size = mem::size_of::<XUsbRequestNotification>() as u32;
-                self.xusb_notify_buf.serial_no = self.serial_no;
-                let ptr = &mut *self.xusb_notify_buf as *mut _ as *mut c_void;
-                let sz = self.xusb_notify_buf.size;
-                unsafe {
-                    DeviceIoControl(
-                        self.bus_handle,
-                        IOCTL_XUSB_REQUEST_NOTIFICATION,
-                        ptr,
-                        sz,
-                        ptr,
-                        sz,
-                        &mut transferred,
-                        &mut *self.notify_overlapped,
-                    );
-                }
-                self.notify_pending = true;
+                *self.xusb_notify_buf = XUsbRequestNotification {
+                    size: mem::size_of::<XUsbRequestNotification>() as u32,
+                    serial_no: self.serial_no,
+                    large_motor: 0,
+                    small_motor: 0,
+                    led_number: 0,
+                };
+                let size = self.xusb_notify_buf.size;
+                (IOCTL_XUSB_REQUEST_NOTIFICATION, &mut *self.xusb_notify_buf as *mut _ as *mut c_void, size)
             }
             EmulationTarget::DualShock4 => {
-                self.ds4_notify_buf.size = mem::size_of::<DS4RequestNotification>() as u32;
-                self.ds4_notify_buf.serial_no = self.serial_no;
-                let ptr = &mut *self.ds4_notify_buf as *mut _ as *mut c_void;
-                let sz = self.ds4_notify_buf.size;
-                unsafe {
-                    DeviceIoControl(
-                        self.bus_handle,
-                        IOCTL_DS4_REQUEST_NOTIFICATION,
-                        ptr,
-                        sz,
-                        ptr,
-                        sz,
-                        &mut transferred,
-                        &mut *self.notify_overlapped,
-                    );
-                }
-                self.notify_pending = true;
+                *self.ds4_notify_buf = DS4RequestNotification {
+                    size: mem::size_of::<DS4RequestNotification>() as u32,
+                    serial_no: self.serial_no,
+                    small_motor: 0,
+                    large_motor: 0,
+                    lightbar_r: 0,
+                    lightbar_g: 0,
+                    lightbar_b: 0,
+                };
+                let size = self.ds4_notify_buf.size;
+                (IOCTL_DS4_REQUEST_NOTIFICATION, &mut *self.ds4_notify_buf as *mut _ as *mut c_void, size)
             }
-        }
+        };
+        let mut transferred = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(self.bus.raw(), ioctl, buf, size, buf, size, &mut transferred, &mut *self.notify_overlapped)
+        };
+        self.notify_pending = ok != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING;
+        self.notify_retry_at = (!self.notify_pending).then(|| Instant::now() + NOTIFY_REARM_BACKOFF);
     }
 
     /// Non-blocking poll for force-feedback (rumble / LED) updates sent by the active game.
@@ -782,16 +712,15 @@ impl VirtualController {
             return None;
         }
 
-        let mut transferred = 0u32;
-        let ok = unsafe {
-            GetOverlappedResult(
-                self.bus_handle,
-                &*self.notify_overlapped,
-                &mut transferred,
-                0, // Non-blocking check
-            )
-        };
+        // HasOverlappedIoCompleted: the kernel updates `Internal` in place, so the common "no new
+        // rumble" case costs a memory read instead of a syscall on every input report.
+        const STATUS_PENDING: usize = 0x103;
+        if unsafe { ptr::read_volatile(&self.notify_overlapped.Internal) } == STATUS_PENDING {
+            return None;
+        }
 
+        let mut transferred = 0u32;
+        let ok = unsafe { GetOverlappedResult(self.bus.raw(), &*self.notify_overlapped, &mut transferred, 0) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_INCOMPLETE && err != ERROR_IO_PENDING {
@@ -819,19 +748,34 @@ impl VirtualController {
             },
         };
 
-        // Re-arm immediately for next rumble update
+        // Re-arm immediately for the next rumble update.
         self.arm_notification();
         Some(ev)
     }
 
+    /// Cancels the in-flight notification and waits until the kernel is done with its buffers.
+    fn cancel_notification(&mut self) {
+        if !self.notify_pending {
+            return;
+        }
+        self.notify_pending = false;
+        unsafe { CancelIoEx(self.bus.raw(), &*self.notify_overlapped) };
+        if self.notify_event.wait(Duration::from_secs(2)) {
+            let mut transferred = 0u32;
+            unsafe { GetOverlappedResult(self.bus.raw(), &*self.notify_overlapped, &mut transferred, 0) };
+        } else {
+            // The driver never released the request: leak its buffers instead of letting the kernel
+            // write into freed memory later (and never hang shutdown waiting for it).
+            mem::forget(mem::replace(&mut self.notify_overlapped, Box::new(unsafe { mem::zeroed() })));
+            mem::forget(mem::replace(&mut self.xusb_notify_buf, Box::new(unsafe { mem::zeroed() })));
+            mem::forget(mem::replace(&mut self.ds4_notify_buf, Box::new(unsafe { mem::zeroed() })));
+            self.notify_overlapped.hEvent = self.notify_event.raw();
+        }
+    }
+
     pub fn unplug(&mut self) {
+        self.cancel_notification();
         if self.serial_no != 0 {
-            if self.notify_pending {
-                unsafe {
-                    CancelIoEx(self.bus_handle, &*self.notify_overlapped);
-                }
-                self.notify_pending = false;
-            }
             let mut req = VigemUnplugTarget {
                 size: mem::size_of::<VigemUnplugTarget>() as u32,
                 serial_no: self.serial_no,
@@ -844,26 +788,15 @@ impl VirtualController {
                 0,
             );
             self.serial_no = 0;
+            self.last_xusb = None;
         }
     }
 }
 
 impl Drop for VirtualController {
     fn drop(&mut self) {
+        // Handles and events close via their own Drop after this, in field order.
         self.unplug();
-        unsafe {
-            if !self.io_event.is_null() && self.io_event != INVALID_HANDLE_VALUE {
-                CloseHandle(self.io_event);
-            }
-            if !self.notify_overlapped.hEvent.is_null()
-                && self.notify_overlapped.hEvent != INVALID_HANDLE_VALUE
-            {
-                CloseHandle(self.notify_overlapped.hEvent);
-            }
-            if !self.bus_handle.is_null() && self.bus_handle != INVALID_HANDLE_VALUE {
-                CloseHandle(self.bus_handle);
-            }
-        }
     }
 }
 

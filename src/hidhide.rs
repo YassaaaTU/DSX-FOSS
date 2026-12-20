@@ -1,12 +1,11 @@
 //! Direct pure-Rust client for the `\\.\HidHide` kernel filter driver.
 //! Implements the exact ABI contract from `nefarius/HidHide/Shared/HidHideIoctlContract.h`.
 
+use crate::win::{from_wide, wide, Handle};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{GetLastError, GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, QueryDosDeviceW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
@@ -33,8 +32,6 @@ pub const IOCTL_GET_ACTIVE: u32 =
     ctl_code(IO_CONTROL_DEVICE_TYPE, 2052, METHOD_BUFFERED, FILE_READ_DATA);
 pub const IOCTL_SET_ACTIVE: u32 =
     ctl_code(IO_CONTROL_DEVICE_TYPE, 2053, METHOD_BUFFERED, FILE_READ_DATA);
-pub const IOCTL_GET_WLINVERSE: u32 =
-    ctl_code(IO_CONTROL_DEVICE_TYPE, 2054, METHOD_BUFFERED, FILE_READ_DATA);
 pub const IOCTL_SET_WLINVERSE: u32 =
     ctl_code(IO_CONTROL_DEVICE_TYPE, 2055, METHOD_BUFFERED, FILE_READ_DATA);
 pub const IOCTL_ADD_SESSION_BLACKLIST: u32 =
@@ -42,24 +39,11 @@ pub const IOCTL_ADD_SESSION_BLACKLIST: u32 =
 pub const IOCTL_CLR_SESSION_BLACKLIST: u32 =
     ctl_code(IO_CONTROL_DEVICE_TYPE, 2057, METHOD_BUFFERED, FILE_READ_DATA);
 
-struct ScopedHandle(HANDLE);
-
-impl Drop for ScopedHandle {
-    fn drop(&mut self) {
-        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 pub struct HidHideClient;
 
 impl HidHideClient {
-    fn open_control_device() -> Result<ScopedHandle, String> {
-        let mut path: Vec<u16> = "\\\\.\\HidHide".encode_utf16().collect();
-        path.push(0);
+    fn open_control_device() -> Result<Handle, String> {
+        let path = wide(r"\\.\HidHide");
 
         // Because HidHide's control device sets WdfDeviceInitSetExclusive(TRUE),
         // retry briefly if another tool (or HidHideCLI) is mid-call.
@@ -75,8 +59,8 @@ impl HidHideClient {
                     ptr::null_mut(),
                 )
             };
-            if handle != INVALID_HANDLE_VALUE {
-                return Ok(ScopedHandle(handle));
+            if let Some(handle) = Handle::new(handle) {
+                return Ok(handle);
             }
             if attempt < 4 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -90,8 +74,11 @@ impl HidHideClient {
         ))
     }
 
+    /// Checks for the `\\.\HidHide` symbolic link without opening the (exclusive) control device,
+    /// so it never contends with a concurrent cloak/uncloak call or the HidHide Configuration Client.
     pub fn is_present() -> bool {
-        Self::open_control_device().is_ok()
+        let mut target = [0u16; 260];
+        unsafe { QueryDosDeviceW(wide("HidHide").as_ptr(), target.as_mut_ptr(), target.len() as u32) != 0 }
     }
 
     pub fn get_active() -> Result<bool, String> {
@@ -100,7 +87,7 @@ impl HidHideClient {
         let mut returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 IOCTL_GET_ACTIVE,
                 ptr::null(),
                 0,
@@ -124,7 +111,7 @@ impl HidHideClient {
         let mut returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 IOCTL_SET_ACTIVE,
                 &val as *const u8 as *const c_void,
                 1,
@@ -148,7 +135,7 @@ impl HidHideClient {
         let mut returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 IOCTL_SET_WLINVERSE,
                 &val as *const u8 as *const c_void,
                 1,
@@ -171,7 +158,7 @@ impl HidHideClient {
         let mut needed_bytes: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 ioctl_code,
                 ptr::null(),
                 0,
@@ -197,7 +184,7 @@ impl HidHideClient {
         let mut returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 ioctl_code,
                 ptr::null(),
                 0,
@@ -225,7 +212,7 @@ impl HidHideClient {
         let mut returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 ioctl_code,
                 buf.as_ptr() as *const c_void,
                 byte_len,
@@ -261,60 +248,43 @@ impl HidHideClient {
         Self::set_multi_sz(IOCTL_SET_BLACKLIST, instance_ids)
     }
 
-    /// Registers an instance ID in HidHide's kernel-tracked per-PID session blacklist
-    /// (available on modern HidHide drivers) AND in the standard blacklist for universal compatibility.
-    pub fn cloak_instance_id(instance_id: &str) -> Result<(), String> {
-        Self::cloak_multiple_instance_ids(&[instance_id.to_string()])
-    }
-
-    /// Registers multiple instance IDs in HidHide's blacklist and session blacklist in a single pass.
-    pub fn cloak_multiple_instance_ids(instance_ids: &[String]) -> Result<(), String> {
-        if instance_ids.is_empty() {
-            return Ok(());
-        }
-        let mut list = Self::get_blacklist().unwrap_or_default();
-        let mut changed = false;
-        let mut normalized_batch = Vec::new();
-
-        for id in instance_ids {
-            let trimmed = id.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let normalized = trimmed.to_uppercase();
-            normalized_batch.push(normalized.clone());
-            if !list
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&normalized))
-            {
-                list.push(normalized);
-                changed = true;
-            }
+    /// Adds instance IDs to HidHide's persistent blacklist (written only if something is new) and to
+    /// the kernel-held per-process session blacklist. Returns the IDs that were not blacklisted yet,
+    /// so the caller can later remove exactly what it added.
+    pub fn cloak_multiple_instance_ids(instance_ids: &[String]) -> Result<Vec<String>, String> {
+        let batch: Vec<String> = instance_ids
+            .iter()
+            .map(|id| id.trim().to_ascii_uppercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if batch.is_empty() {
+            return Ok(Vec::new());
         }
 
-        if changed {
+        let mut list = Self::get_blacklist()?;
+        let added: Vec<String> = batch
+            .iter()
+            .filter(|id| !list.iter().any(|existing| existing.eq_ignore_ascii_case(id)))
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            list.extend(added.iter().cloned());
             Self::set_blacklist(&list)?;
         }
-
-        if !normalized_batch.is_empty() {
-            let _ = Self::set_multi_sz(IOCTL_ADD_SESSION_BLACKLIST, &normalized_batch);
-        }
-        Ok(())
+        let _ = Self::set_multi_sz(IOCTL_ADD_SESSION_BLACKLIST, &batch);
+        Ok(added)
     }
 
     /// Removes the specified device instance IDs from the HidHide blacklist.
     pub fn uncloak_instance_ids(to_remove: &[String]) -> Result<(), String> {
         let _ = Self::clear_session_blacklist();
-        let current = Self::get_blacklist()?;
-        let filtered: Vec<String> = current
-            .into_iter()
-            .filter(|item| {
-                !to_remove
-                    .iter()
-                    .any(|rem| rem.eq_ignore_ascii_case(item))
-            })
-            .collect();
-        Self::set_blacklist(&filtered)
+        let mut list = Self::get_blacklist()?;
+        let before = list.len();
+        list.retain(|item| !to_remove.iter().any(|rem| rem.eq_ignore_ascii_case(item)));
+        if list.len() == before {
+            return Ok(());
+        }
+        Self::set_blacklist(&list)
     }
 
     pub fn clear_session_blacklist() -> Result<(), String> {
@@ -322,7 +292,7 @@ impl HidHideClient {
         let mut returned: u32 = 0;
         unsafe {
             DeviceIoControl(
-                dev.0,
+                dev.raw(),
                 IOCTL_CLR_SESSION_BLACKLIST,
                 ptr::null(),
                 0,
@@ -347,9 +317,7 @@ impl HidHideClient {
         let drive = &clean[0..2]; // e.g. "C:"
         let remainder = &clean[2..]; // e.g. "\Git\DSX-FOSS\target\release\dsx-foss.exe"
 
-        let mut drive_w: Vec<u16> = drive.encode_utf16().collect();
-        drive_w.push(0);
-
+        let drive_w = wide(drive);
         let mut target_buf = vec![0u16; 1024];
         let chars = unsafe {
             QueryDosDeviceW(
@@ -364,9 +332,7 @@ impl HidHideClient {
             }));
         }
 
-        let end = target_buf.iter().position(|&c| c == 0).unwrap_or(0);
-        let nt_prefix = String::from_utf16_lossy(&target_buf[..end]);
-        Ok(format!("{}{}", nt_prefix, remainder))
+        Ok(format!("{}{}", from_wide(&target_buf), remainder))
     }
 
     /// Whitelists our own executable in HidHide, ensures inverse whitelist mode is OFF,
@@ -397,15 +363,27 @@ impl HidHideClient {
             steam_removed = whitelist.len() != before_len;
         }
 
-        if !whitelist
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&dos_path))
-        {
+        let missing_self = !whitelist.iter().any(|p| p.eq_ignore_ascii_case(&dos_path));
+        if missing_self {
             whitelist.push(dos_path);
         }
-
-        Self::set_whitelist(&whitelist)?;
+        if missing_self || steam_removed {
+            Self::set_whitelist(&whitelist)?;
+        }
         Ok(steam_removed)
+    }
+
+    /// Removes this executable from the whitelist (used by the uninstaller).
+    pub fn unwhitelist_self() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dos_path = Self::win32_path_to_dos_device_path(&exe)?;
+        let mut whitelist = Self::get_whitelist()?;
+        let before = whitelist.len();
+        whitelist.retain(|p| !p.eq_ignore_ascii_case(&dos_path));
+        if whitelist.len() != before {
+            Self::set_whitelist(&whitelist)?;
+        }
+        Ok(())
     }
 }
 
@@ -452,7 +430,6 @@ mod tests {
         assert_eq!(IOCTL_SET_BLACKLIST, 0x8001_600C);
         assert_eq!(IOCTL_GET_ACTIVE, 0x8001_6010);
         assert_eq!(IOCTL_SET_ACTIVE, 0x8001_6014);
-        assert_eq!(IOCTL_GET_WLINVERSE, 0x8001_6018);
         assert_eq!(IOCTL_SET_WLINVERSE, 0x8001_601C);
         assert_eq!(IOCTL_ADD_SESSION_BLACKLIST, 0x8001_6020);
         assert_eq!(IOCTL_CLR_SESSION_BLACKLIST, 0x8001_6024);

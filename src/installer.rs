@@ -1,237 +1,193 @@
-//! Self-contained native Windows Installer (`--install` or when launched as `*Setup*.exe`)
-//! and Uninstaller (`--uninstall` integrated with Windows "Installed Apps" / Add-Remove Programs).
+//! Self-contained installer (`--install`, `/S`, or launched as `*Setup*.exe`), uninstaller
+//! (`--uninstall`, registered in Windows "Installed apps") and sign-in autostart.
 
-use crate::driver_setup::{install_missing_drivers, DriverHealth};
+use crate::controller_manager::AppConfig;
+use crate::driver_setup::{install_missing_drivers, ps_quote, DriverHealth};
 use crate::hidhide::HidHideClient;
-use crate::tray::set_autostart_enabled;
 use crate::updater::CURRENT_VERSION;
+use crate::win::{from_wide, is_elevated, run_hidden, wide, Handle};
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
-    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
-};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
 
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DSX-FOSS";
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APP_NAME: &str = "DSX-FOSS";
 
-fn to_wide(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
-}
-
-/// Checks if the current executable was launched as a Setup installer (e.g., `DSX-FOSS-v0.1.0-Setup.exe`
-/// or with `--install`).
+/// `--install`, `/S`, or an executable named like `DSX-FOSS-v0.1.0-Setup.exe`.
 pub fn is_invoked_as_installer(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--install" || a == "/S") {
         return true;
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
-            let lower = stem.to_ascii_lowercase();
-            if lower.contains("setup") || lower.contains("installer") {
-                return true;
-            }
-        }
-    }
-    false
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|stem| stem.contains("setup") || stem.contains("installer"))
 }
 
 pub fn install_dir() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
+    env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-    base.join("Programs").join("DSX-FOSS")
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("Programs")
+        .join(APP_NAME)
 }
 
-/// Runs the interactive (or `/S` silent) installation wizard.
+fn ask(text: &str, title: &str) -> bool {
+    unsafe { MessageBoxW(ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+fn show_msg(text: &str, silent: bool) {
+    if !silent {
+        unsafe {
+            MessageBoxW(ptr::null_mut(), wide(text).as_ptr(), wide("DSX-FOSS Setup").as_ptr(), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+}
+
+/// Asks a running DSX-FOSS to quit cleanly (so it uncloaks the controller and unplugs its virtual
+/// pad), waits for it, then force-closes any copy still running (never this process).
+pub fn stop_running_instance() {
+    if let Some(pid) = crate::tray::signal_running_instance(crate::tray::CMD_QUIT) {
+        if let Some(process) = Handle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) }) {
+            unsafe { WaitForSingleObject(process.raw(), 5000) };
+        }
+    }
+    let not_me = format!("PID ne {}", std::process::id());
+    run_hidden("taskkill.exe", &["/F", "/IM", "dsx-foss.exe", "/FI", &not_me]);
+}
+
+/// Runs the interactive (or `/S` silent) installation.
 pub fn run_installer(silent: bool) {
     let target_dir = install_dir();
     let target_exe = target_dir.join("dsx-foss.exe");
 
     if !silent {
-        let drv = DriverHealth::check();
-        let drv_note = if drv.all_ready() {
-            "• ViGEmBus & HidHide drivers: Already installed"
+        let drv_note = if DriverHealth::check().all_ready() {
+            "- ViGEmBus & HidHide drivers: already installed"
         } else {
-            "• ViGEmBus & HidHide drivers: Missing drivers will be installed automatically"
+            "- ViGEmBus & HidHide drivers: missing drivers will be installed"
         };
-
         let prompt = format!(
-            "Welcome to DSX-FOSS v{} Setup!\n\n\
-             This installer will:\n\
-             • Install DSX-FOSS to:\n  {}\n\
-             • Create Start Menu & Desktop shortcuts\n\
-             • Register in Windows Installed Apps (Add/Remove Programs)\n\
-             {}\n\n\
-             Would you like to install DSX-FOSS now?",
-            CURRENT_VERSION,
-            target_dir.display(),
-            drv_note
+            "Welcome to DSX-FOSS v{CURRENT_VERSION} Setup!\n\n\
+             This will:\n\
+             - Install DSX-FOSS to:\n  {}\n\
+             - Create Start Menu & Desktop shortcuts\n\
+             - Register it in Windows Installed apps\n\
+             {drv_note}\n\n\
+             Install DSX-FOSS now?",
+            target_dir.display()
         );
-
-        let ans = unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                to_wide(&prompt).as_ptr(),
-                to_wide(&format!("DSX-FOSS v{} Setup", CURRENT_VERSION)).as_ptr(),
-                MB_YESNO | MB_ICONQUESTION,
-            )
-        };
-        if ans != IDYES {
+        if !ask(&prompt, &format!("DSX-FOSS v{CURRENT_VERSION} Setup")) {
             return;
         }
     }
 
-    // 1. Stop any running instance of dsx-foss.exe so we can overwrite cleanly
-    let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "dsx-foss.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    stop_running_instance();
 
-    // 2. Create install directory and copy executable
     if let Err(e) = fs::create_dir_all(&target_dir) {
-        show_msg(
-            &format!("Failed to create directory {}: {}", target_dir.display(), e),
-            silent,
-        );
+        show_msg(&format!("Failed to create {}: {e}", target_dir.display()), silent);
         return;
     }
-
     if let Ok(current_exe) = env::current_exe() {
         if current_exe != target_exe {
+            // A running copy can be renamed but not overwritten.
             let old_exe = target_dir.join("dsx-foss.old.exe");
             let _ = fs::remove_file(&old_exe);
             if target_exe.exists() {
                 let _ = fs::rename(&target_exe, &old_exe);
             }
             if let Err(e) = fs::copy(&current_exe, &target_exe) {
-                show_msg(
-                    &format!("Failed to copy executable to {}: {}", target_exe.display(), e),
-                    silent,
-                );
+                show_msg(&format!("Failed to copy DSX-FOSS to {}: {e}", target_exe.display()), silent);
                 return;
             }
         }
     }
 
-    // 3. Create Start Menu & Desktop Shortcuts (.lnk)
     create_shortcuts(&target_exe);
-
-    // 4. Register in Windows Installed Apps (Add/Remove Programs)
     register_uninstaller(&target_dir, &target_exe);
-
-    // 5. Verify / Install Missing Kernel Drivers (ViGEmBus & HidHide)
-    let drv = DriverHealth::check();
-    if !drv.all_ready() {
+    if !DriverHealth::check().all_ready() {
         let _ = install_missing_drivers();
     }
-
-    // 6. Launch Installed DSX-FOSS
     let _ = Command::new(&target_exe).spawn();
 
-    if !silent {
-        show_msg(
-            &format!(
-                "DSX-FOSS v{} has been installed successfully and launched!\n\n\
-                 You can access it anytime from your System Tray, Desktop, or Start Menu.",
-                CURRENT_VERSION
-            ),
-            false,
-        );
-    }
+    show_msg(
+        &format!(
+            "DSX-FOSS v{CURRENT_VERSION} is installed and running.\n\n\
+             Find it in the notification area, on the Desktop, or in the Start menu."
+        ),
+        silent,
+    );
 }
 
-/// Runs the uninstaller (`dsx-foss.exe --uninstall`).
+/// Runs the uninstaller (`dsx-foss.exe --uninstall`). Expects to be elevated already.
 pub fn run_uninstaller(silent: bool) {
-    if !silent {
-        let ans = unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                to_wide(
-                    "Are you sure you want to uninstall DSX-FOSS and uncloak all controllers?",
-                )
-                .as_ptr(),
-                to_wide("Uninstall DSX-FOSS").as_ptr(),
-                MB_YESNO | MB_ICONQUESTION,
-            )
-        };
-        if ans != IDYES {
-            return;
-        }
+    if !silent && !ask("Uninstall DSX-FOSS and uncloak all controllers?", "Uninstall DSX-FOSS") {
+        return;
     }
 
-    // 1. Uncloak HidHide and remove autostart
-    let _ = HidHideClient::clear_session_blacklist();
-    let _ = HidHideClient::set_active(false);
-    set_autostart_enabled(false);
+    stop_running_instance();
+    let _ = set_autostart(false);
 
-    // 2. Remove shortcuts
+    // Leave HidHide as if DSX-FOSS had never been there.
+    if HidHideClient::is_present() {
+        let _ = HidHideClient::uncloak_instance_ids(&crate::pnp::known_dualsense_ids());
+        let _ = HidHideClient::unwhitelist_self();
+        let _ = HidHideClient::clear_session_blacklist();
+        let _ = HidHideClient::set_active(false);
+    }
+
     remove_shortcuts();
-
-    // 3. Remove Windows Uninstall Registry Key
-    unsafe {
-        let subkey = to_wide(UNINSTALL_SUBKEY);
-        RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr());
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_SUBKEY).as_ptr()) };
+    if let Some(dir) = AppConfig::dir() {
+        let _ = fs::remove_dir_all(dir);
     }
 
-    // 4. Schedule self-deletion of the installation folder after exit
+    // The folder holds this running executable: delete it a moment after we exit. `raw_arg` keeps
+    // cmd.exe's own quoting intact.
     let dir = install_dir();
-    let cmd_str = format!(
-        "ping 127.0.0.1 -n 2 > nul & rmdir /s /q \"{}\"",
-        dir.to_string_lossy()
-    );
-    let _ = Command::new("cmd.exe")
-        .args(["/C", &cmd_str])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-
-    if !silent {
-        show_msg("DSX-FOSS has been uninstalled and your controller is uncloaked.", false);
+    if dir.join("dsx-foss.exe").exists() {
+        let _ = Command::new("cmd.exe")
+            .raw_arg(format!("/D /C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
+
+    show_msg("DSX-FOSS has been uninstalled and your controller is visible to all apps again.", silent);
 }
 
-fn create_shortcuts(target_exe: &PathBuf) {
-    let ps_cmd = format!(
+fn create_shortcuts(target_exe: &Path) {
+    let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
-         $sm = Join-Path ([Environment]::GetFolderPath('Programs')) 'DSX-FOSS.lnk'; \
-         $s1 = $ws.CreateShortcut($sm); $s1.TargetPath = '{0}'; $s1.Description = 'DSX-FOSS DualSense Controller Manager'; $s1.Save(); \
-         $dt = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DSX-FOSS.lnk'; \
-         $s2 = $ws.CreateShortcut($dt); $s2.TargetPath = '{0}'; $s2.Description = 'DSX-FOSS DualSense Controller Manager'; $s2.Save()",
-        target_exe.to_string_lossy()
+         foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {{ \
+           $s = $ws.CreateShortcut((Join-Path $dir 'DSX-FOSS.lnk')); $s.TargetPath = {exe}; \
+           $s.Description = 'DSX-FOSS DualSense Controller Manager'; $s.Save() }}",
+        exe = ps_quote(&target_exe.to_string_lossy())
     );
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    run_hidden("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
 }
 
 fn remove_shortcuts() {
-    let ps_cmd = "\
-        Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'DSX-FOSS.lnk') -Force -ErrorAction SilentlyContinue; \
-        Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'DSX-FOSS.lnk') -Force -ErrorAction SilentlyContinue";
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    let script = "foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) { \
+                  Remove-Item -LiteralPath (Join-Path $dir 'DSX-FOSS.lnk') -Force -ErrorAction SilentlyContinue }";
+    run_hidden("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script]);
 }
 
-fn register_uninstaller(target_dir: &PathBuf, target_exe: &PathBuf) {
+fn register_uninstaller(target_dir: &Path, target_exe: &Path) {
     unsafe {
         let mut hkey = ptr::null_mut();
-        let subkey = to_wide(UNINSTALL_SUBKEY);
         if RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            subkey.as_ptr(),
+            wide(UNINSTALL_SUBKEY).as_ptr(),
             0,
             ptr::null(),
             REG_OPTION_NON_VOLATILE,
@@ -243,58 +199,193 @@ fn register_uninstaller(target_dir: &PathBuf, target_exe: &PathBuf) {
         {
             return;
         }
-
         let set_str = |name: &str, val: &str| {
-            let n = to_wide(name);
-            let v = to_wide(val);
-            let _ = RegSetValueExW(
-                hkey,
-                n.as_ptr(),
-                0,
-                REG_SZ,
-                v.as_ptr() as *const u8,
-                (v.len() * 2) as u32,
-            );
+            let v = wide(val);
+            RegSetValueExW(hkey, wide(name).as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
         };
         let set_dword = |name: &str, val: u32| {
-            let n = to_wide(name);
-            let _ = RegSetValueExW(
-                hkey,
-                n.as_ptr(),
-                0,
-                REG_DWORD,
-                &val as *const u32 as *const u8,
-                4,
-            );
+            RegSetValueExW(hkey, wide(name).as_ptr(), 0, REG_DWORD, &val as *const u32 as *const u8, 4);
         };
 
-        let exe_str = target_exe.to_string_lossy();
-        let uninstall_cmd = format!("\"{}\" --uninstall", exe_str);
-
-        set_str("DisplayName", "DSX-FOSS — DualSense Controller Manager");
+        let exe = target_exe.to_string_lossy();
+        set_str("DisplayName", "DSX-FOSS - DualSense Controller Manager");
         set_str("DisplayVersion", CURRENT_VERSION);
         set_str("Publisher", "Yasir Jumaah (YassaaaTU)");
-        set_str("URLInfoAbout", "https://github.com/YassaaaTU/DSX-FOSS");
-        set_str("DisplayIcon", &exe_str);
+        set_str("URLInfoAbout", env!("CARGO_PKG_REPOSITORY"));
+        set_str("DisplayIcon", &exe);
         set_str("InstallLocation", &target_dir.to_string_lossy());
-        set_str("UninstallString", &uninstall_cmd);
+        set_str("UninstallString", &format!("\"{exe}\" --uninstall"));
+        set_str("QuietUninstallString", &format!("\"{exe}\" --uninstall /S"));
         set_dword("NoModify", 1);
         set_dword("NoRepair", 1);
-        set_dword("EstimatedSize", 512);
-
+        set_dword("EstimatedSize", (fs::metadata(target_exe).map_or(0, |m| m.len()) / 1024) as u32);
         RegCloseKey(hkey);
     }
 }
 
-fn show_msg(text: &str, silent: bool) {
-    if !silent {
-        unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                to_wide(text).as_ptr(),
-                to_wide("DSX-FOSS Setup").as_ptr(),
-                MB_OK | MB_ICONINFORMATION,
-            );
+// ---------------------------------------------------------------------------------------------
+// Autostart
+//
+// DSX-FOSS runs elevated (it restarts device nodes and toggles drivers). A plain `Run` registry
+// entry would show a UAC prompt at every sign-in, so autostart is a Task Scheduler logon task with
+// "Run with highest privileges" instead. The `Run` value is only a fallback when not elevated.
+// ---------------------------------------------------------------------------------------------
+
+/// The `Run` value's command line, if present.
+fn run_value() -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_SUBKEY).as_ptr(),
+            wide(APP_NAME).as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut bytes,
+        )
+    };
+    (rc == 0).then(|| from_wide(&buf))
+}
+
+fn run_value_present() -> bool {
+    run_value().is_some()
+}
+
+fn set_run_value(enable: bool) -> Result<(), String> {
+    unsafe {
+        if !enable {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_SUBKEY).as_ptr(), wide(APP_NAME).as_ptr());
+            return Ok(());
         }
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let mut hkey = ptr::null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide(RUN_SUBKEY).as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &mut hkey,
+            ptr::null_mut(),
+        ) != 0
+        {
+            return Err("Could not open the Windows Run registry key.".into());
+        }
+        let data = wide(&format!("\"{}\" --minimized", exe.display()));
+        let rc = RegSetValueExW(
+            hkey,
+            wide(APP_NAME).as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr() as *const u8,
+            (data.len() * 2) as u32,
+        );
+        RegCloseKey(hkey);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("Could not write the Run registry value (error {rc})."))
+        }
+    }
+}
+
+fn task_present() -> bool {
+    let file = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\Tasks")
+        .join(APP_NAME);
+    match fs::metadata(&file) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // The Tasks folder is admin-only; ask the Task Scheduler instead.
+        Err(_) => run_hidden("schtasks.exe", &["/Query", "/TN", APP_NAME]),
+    }
+}
+
+pub fn autostart_enabled() -> bool {
+    task_present() || run_value_present()
+}
+
+/// A `Run` entry for this very executable, left by an older version (or written while not elevated),
+/// that can now be upgraded to a prompt-free scheduled task. Entries for another copy are left alone.
+pub fn legacy_autostart_present() -> bool {
+    let Ok(exe) = env::current_exe() else { return false };
+    let exe = exe.to_string_lossy().to_ascii_lowercase();
+    is_elevated() && run_value().is_some_and(|cmd| cmd.to_ascii_lowercase().contains(&exe))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn create_logon_task() -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let user = match (env::var("USERDOMAIN"), env::var("USERNAME")) {
+        (Ok(domain), Ok(name)) => format!("{domain}\\{name}"),
+        (_, Ok(name)) => name,
+        _ => return Err("Could not determine the current user.".into()),
+    };
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts DSX-FOSS in the notification area when you sign in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT3S</Delay></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>"{exe}"</Command><Arguments>--minimized</Arguments></Exec></Actions>
+</Task>"#,
+        user = xml_escape(&user),
+        exe = xml_escape(&exe.to_string_lossy()),
+    );
+    // schtasks wants the file as UTF-16 with a BOM, matching the declared encoding.
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    let path = env::temp_dir().join(format!("dsx-foss-task-{}.xml", std::process::id()));
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let ok = run_hidden("schtasks.exe", &["/Create", "/TN", APP_NAME, "/XML", &path.to_string_lossy(), "/F"]);
+    let _ = fs::remove_file(&path);
+    if ok {
+        Ok(())
+    } else {
+        Err("Task Scheduler refused the sign-in task.".into())
+    }
+}
+
+/// Turns sign-in autostart on or off. Prefers the elevated scheduled task; falls back to `Run`.
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    if enable {
+        if create_logon_task().is_ok() {
+            return set_run_value(false);
+        }
+        return set_run_value(true);
+    }
+    if task_present() {
+        run_hidden("schtasks.exe", &["/Delete", "/TN", APP_NAME, "/F"]);
+    }
+    set_run_value(false)?;
+    if task_present() {
+        return Err("Could not remove the DSX-FOSS sign-in task. Run DSX-FOSS as administrator and try again.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_xml_escape() {
+        assert_eq!(xml_escape(r#"C:\A&B\<x>"q"'.exe"#), r"C:\A&amp;B\&lt;x&gt;&quot;q&quot;&apos;.exe");
     }
 }

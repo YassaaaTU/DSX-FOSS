@@ -1,0 +1,107 @@
+//! Small shared Win32 helpers: UTF-16 strings, RAII kernel handles, events, and hidden child processes.
+
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use std::{mem, ptr};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
+};
+
+/// NUL-terminated UTF-16 copy of `s` for `*W` APIs.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Decodes a UTF-16 buffer up to its first NUL (or its end).
+pub fn from_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Owned kernel handle, closed on drop.
+pub struct Handle(HANDLE);
+
+// SAFETY: kernel object handles are process-wide and valid on any thread.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Handle {
+    /// Takes ownership of `h`, or `None` for the null / `INVALID_HANDLE_VALUE` failure sentinels.
+    pub fn new(h: HANDLE) -> Option<Self> {
+        (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(Self(h))
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Unnamed Win32 event (manual- or auto-reset), initially non-signaled.
+pub struct Event(Handle);
+
+impl Event {
+    pub fn new(manual_reset: bool) -> Option<Self> {
+        let h = unsafe { CreateEventW(std::ptr::null(), manual_reset as i32, 0, std::ptr::null()) };
+        Handle::new(h).map(Self)
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.0.raw()
+    }
+
+    pub fn set(&self) {
+        unsafe {
+            SetEvent(self.raw());
+        }
+    }
+
+    /// Blocks until the event is signaled or `timeout` passes. Returns `true` if signaled.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        unsafe { WaitForSingleObject(self.raw(), ms) == 0 }
+    }
+}
+
+/// Whether this process runs with an elevated (administrator) token.
+pub fn is_elevated() -> bool {
+    let mut token = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let Some(token) = Handle::new(token) else { return false };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenElevation,
+            &mut elevation as *mut _ as *mut _,
+            mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+/// Runs a console tool without flashing a window; `true` if it exited with code 0.
+pub fn run_hidden(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
