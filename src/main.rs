@@ -35,6 +35,11 @@ fn main() {
         return;
     }
 
+    // Update-check helper process (`--check-update <owner/repo>`), see `updater`.
+    if args.first().is_some_and(|a| a == "--check-update") {
+        std::process::exit(updater::run_check_update_cli(args.get(1).map_or("", String::as_str)));
+    }
+
     // Command-line tools.
     if has("--status") {
         attach_console();

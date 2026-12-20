@@ -7,7 +7,7 @@ use crate::controller_manager::SharedControllerState;
 use crate::win::wide;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use std::ptr;
@@ -34,14 +34,47 @@ pub struct UpdateInfo {
 pub fn spawn_background_update_check(shared: Arc<SharedControllerState>) {
     let _ = std::thread::Builder::new().name("dsx-update".into()).spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
-        if let Some(info) = check_github_latest_release(&shared.config().github_repo) {
+        if let Some(info) = check_latest_release_out_of_process(&shared.config().github_repo) {
             shared.set_update_info(info);
         }
     });
 }
 
+/// Runs the check in a short-lived child (`dsx-foss.exe --check-update <owner/repo>`), so the HTTPS/TLS
+/// stack (about 20 DLLs, 1 MB of private memory and its worker threads) never stays loaded in the
+/// long-running app, and a network-stack fault can't take it down.
+pub fn check_latest_release_out_of_process(repo_slug: &str) -> Option<UpdateInfo> {
+    let exe = std::env::current_exe().ok()?;
+    let out = Command::new(exe)
+        .args(["--check-update", repo_slug])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
+    let mut lines = text.lines().map(str::trim);
+    let (tag, url) = (lines.next()?, lines.next()?);
+    Some(UpdateInfo {
+        update_available: is_semver_newer(CURRENT_VERSION, tag),
+        latest_tag: Some(tag.to_string()),
+        release_url: Some(url.to_string()),
+    })
+}
+
+/// Entry point for `--check-update <owner/repo>`: prints the latest tag and release URL.
+pub fn run_check_update_cli(repo_slug: &str) -> i32 {
+    match check_github_latest_release(repo_slug) {
+        Some(UpdateInfo { latest_tag: Some(tag), release_url: Some(url), .. }) => {
+            println!("{tag}\n{url}");
+            0
+        }
+        _ => 1,
+    }
+}
+
 /// Queries `https://api.github.com/repos/<owner>/<repo>/releases/latest`. `None` when offline.
-pub fn check_github_latest_release(repo_slug: &str) -> Option<UpdateInfo> {
+fn check_github_latest_release(repo_slug: &str) -> Option<UpdateInfo> {
     if !is_repo_slug(repo_slug) {
         return None;
     }

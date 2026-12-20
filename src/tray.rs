@@ -8,7 +8,7 @@ use crate::controller_manager::SharedControllerState;
 use crate::driver_setup::{install_missing_drivers, DriverHealth};
 use crate::dualsense::TriggerPreset;
 use crate::installer;
-use crate::updater::{check_github_latest_release, open_url_in_browser, UpdateInfo, CURRENT_VERSION};
+use crate::updater::{check_latest_release_out_of_process, open_url_in_browser, UpdateInfo, CURRENT_VERSION};
 use crate::vigem::EmulationTarget;
 use crate::win::wide;
 use std::cell::{Cell, RefCell};
@@ -642,7 +642,7 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
                 Some(url) => open_url_in_browser(&url),
                 None => {
                     let repo = shared.config().github_repo;
-                    if start_job(hwnd, JOB_UPDATE, move || Job::Update(check_github_latest_release(&repo))) {
+                    if start_job(hwnd, JOB_UPDATE, move || Job::Update(check_latest_release_out_of_process(&repo))) {
                         refresh(hwnd);
                     }
                 }
