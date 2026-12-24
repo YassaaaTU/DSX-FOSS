@@ -16,7 +16,8 @@ use crate::win::wide;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::{mem, ptr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -283,11 +284,21 @@ thread_local! {
 }
 
 static SHARED: OnceLock<Arc<SharedControllerState>> = OnceLock::new();
+static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static MAIN_HWND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static DRIVERS_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn shared() -> &'static SharedControllerState {
     SHARED.get().expect("UI used before run_gui_and_tray_loop")
+}
+
+/// Signals the worker to stop and waits until it unplugs the virtual pad and restores drivers/HidHide.
+fn stop_worker() {
+    shared().shutdown();
+    if let Some(worker) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = worker.join();
+    }
 }
 
 /// Asks the UI thread to repaint the status. Callable from any thread; coalesces bursts.
@@ -299,6 +310,12 @@ pub fn notify_ui() {
     {
         REFRESH_PENDING.store(false, Ordering::Release);
     }
+}
+
+/// Asks the UI thread to re-query driver health on the next refresh.
+pub fn notify_drivers_changed() {
+    DRIVERS_DIRTY.store(true, Ordering::Release);
+    notify_ui();
 }
 
 /// Sends a command (`CMD_SHOW` / `CMD_QUIT`) to an already-running instance and returns its process ID.
@@ -316,8 +333,13 @@ pub fn signal_running_instance(cmd: usize) -> Option<u32> {
     }
 }
 
-pub fn run_gui_and_tray_loop(shared_state: Arc<SharedControllerState>, start_minimized: bool) {
+pub fn run_gui_and_tray_loop(
+    shared_state: Arc<SharedControllerState>,
+    start_minimized: bool,
+    worker: Option<JoinHandle<()>>,
+) {
     let _ = SHARED.set(shared_state);
+    *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = worker;
     unsafe {
         let hinst = GetModuleHandleW(ptr::null());
         let load_icon = |metric| {
@@ -384,6 +406,7 @@ pub fn run_gui_and_tray_loop(shared_state: Arc<SharedControllerState>, start_min
             }
         }
     }
+    stop_worker();
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -426,6 +449,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_REFRESH => {
             REFRESH_PENDING.store(false, Ordering::Release);
+            if DRIVERS_DIRTY.swap(false, Ordering::AcqRel) {
+                UI.with(|ui| ui.drivers.set(DriverHealth::check()));
+            }
             refresh(hwnd);
             0
         }
@@ -513,6 +539,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 ShowWindow(hwnd, SW_HIDE);
             } else {
                 DestroyWindow(hwnd);
+            }
+            0
+        }
+        // Windows sign-out / restart / shutdown: synchronously restore paused drivers & HidHide.
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                stop_worker();
+                tray_icon(hwnd, NIM_DELETE);
             }
             0
         }

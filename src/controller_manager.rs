@@ -412,8 +412,9 @@ impl Worker {
         if !self.shared.remote_play_manual()
             && !remote_play::is_remote_play_running()
             && !VirtualController::is_bus_present()
+            && remote_play::recover_on_startup()
         {
-            remote_play::ensure_vigembus_enabled();
+            crate::tray::notify_drivers_changed();
         }
 
         while self.shared.is_running() {
@@ -567,6 +568,7 @@ impl Worker {
 
         self.publish(None, None, false, "Resuming PC mode (re-enabling ViGEmBus)...".into());
         remote_play::restore_virtual_gamepads(&suspension);
+        crate::tray::notify_drivers_changed();
         self.disconnected_since = None;
     }
 

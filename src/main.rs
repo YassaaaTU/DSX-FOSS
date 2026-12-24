@@ -67,9 +67,9 @@ fn main() {
                 res.stopped_services, res.disabled_bus_ids, res.reboot_required
             );
         } else {
-            let enabled = remote_play::ensure_vigembus_enabled();
+            let recovered = remote_play::recover_on_startup();
             remote_play::start_service_quiet("Parsec");
-            println!("PS Remote Play mode OFF: vigembus_enabled={enabled}, Parsec start requested.");
+            println!("PS Remote Play mode OFF: recovered={recovered}, Parsec start requested.");
         }
         return;
     }
@@ -105,16 +105,13 @@ fn main() {
     let shared = SharedControllerState::new();
     // Debug builds can run the window alone (`DSX_NO_WORKER=1`), leaving controllers and drivers untouched.
     let ui_only = cfg!(debug_assertions) && std::env::var_os("DSX_NO_WORKER").is_some();
+    if !ui_only && !remote_play::is_remote_play_running() {
+        remote_play::recover_on_startup();
+    }
     let worker = (!ui_only).then(|| spawn_controller_worker(shared.clone()));
     updater::spawn_background_update_check(shared.clone());
 
-    tray::run_gui_and_tray_loop(shared.clone(), has("--minimized"));
-
-    // The worker unplugs the virtual pad and releases HidHide before it returns.
-    shared.shutdown();
-    if let Some(worker) = worker {
-        let _ = worker.join();
-    }
+    tray::run_gui_and_tray_loop(shared.clone(), has("--minimized"), worker);
 }
 
 /// Holds the single-instance mutex for the life of the process. `None` if another instance runs;

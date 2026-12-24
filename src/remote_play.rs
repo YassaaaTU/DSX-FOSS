@@ -6,12 +6,15 @@
 //! `Nefarius VirtualPad Driver Service`), disables the virtual gamepad buses via SetupAPI,
 //! uncloaks HidHide, and restores everything when PS Remote Play exits.
 
+use crate::controller_manager::AppConfig;
 use crate::hidhide::HidHideClient;
 use crate::pnp::{devnode_state, disable_device_node, enable_device_node, DevInfoSet};
 use crate::vigem::VirtualController;
 use crate::win::{from_wide, wide, Handle};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use std::{mem, ptr};
+use std::{fs, mem, ptr};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceRegistryPropertyW, DIGCF_ALLCLASSES, SPDRP_SERVICE,
 };
@@ -35,11 +38,53 @@ pub struct VirtualBusDevice {
     pub needs_reboot: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemotePlaySuspension {
     pub disabled_bus_ids: Vec<String>,
     pub stopped_services: Vec<String>,
+    #[serde(skip)]
     pub reboot_required: bool,
+}
+
+const BREADCRUMB_FILE: &str = "remote-play-paused.json";
+
+fn breadcrumb_path() -> Option<PathBuf> {
+    AppConfig::dir().map(|dir| dir.join(BREADCRUMB_FILE))
+}
+
+fn save_breadcrumb(suspension: &RemotePlaySuspension) {
+    if suspension.disabled_bus_ids.is_empty() && suspension.stopped_services.is_empty() {
+        return;
+    }
+    let Some(path) = breadcrumb_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(suspension) {
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn load_breadcrumb() -> Option<RemotePlaySuspension> {
+    let bytes = fs::read(breadcrumb_path()?).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn clear_breadcrumb() {
+    if let Some(path) = breadcrumb_path() {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.tmp"));
+    }
+}
+
+fn push_unique_ci(list: &mut Vec<String>, item: String) {
+    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+        list.push(item);
+    }
 }
 
 /// PIDs of running processes whose image name equals `exe` (ASCII, case-insensitive).
@@ -177,24 +222,36 @@ pub fn suspend_virtual_gamepads_for_remote_play() -> RemotePlaySuspension {
     let _ = HidHideClient::clear_session_blacklist();
     let _ = HidHideClient::set_active(false);
 
-    let mut suspension = RemotePlaySuspension::default();
+    // Merge with any prior breadcrumb so an interrupted session never loses items to restore.
+    let mut suspension = load_breadcrumb().unwrap_or_default();
+    let running_services: Vec<&str> = ["Parsec", "Nefarius VirtualPad Driver Service"]
+        .into_iter()
+        .filter(|svc| is_service_running(svc))
+        .collect();
+    for svc in &running_services {
+        push_unique_ci(&mut suspension.stopped_services, (*svc).to_string());
+    }
 
-    for svc in ["Parsec", "Nefarius VirtualPad Driver Service"] {
-        if is_service_running(svc) {
-            suspension.stopped_services.push(svc.to_string());
-            stop_service_quiet(svc);
-            if svc == "Parsec" {
-                kill_processes("parsecd.exe");
-            }
+    let devices = find_virtual_gamepad_bus_devices();
+    for dev in &devices {
+        if dev.is_started {
+            push_unique_ci(&mut suspension.disabled_bus_ids, dev.instance_id.clone());
         }
     }
 
-    for dev in find_virtual_gamepad_bus_devices() {
+    // Persist before mutating system state, so a crash, kill or power loss can recover next start.
+    save_breadcrumb(&suspension);
+
+    for svc in running_services {
+        stop_service_quiet(svc);
+        if svc == "Parsec" {
+            kill_processes("parsecd.exe");
+        }
+    }
+
+    for dev in devices {
         if !dev.is_started && !dev.needs_reboot {
             continue;
-        }
-        if dev.is_started {
-            suspension.disabled_bus_ids.push(dev.instance_id.clone());
         }
         if dev.needs_reboot {
             enable_device_node(&dev.instance_id);
@@ -226,6 +283,35 @@ pub fn restore_virtual_gamepads(suspension: &RemotePlaySuspension) {
     for svc in &suspension.stopped_services {
         start_service_quiet(svc);
     }
+
+    let still_disabled = find_virtual_gamepad_bus_devices().into_iter().any(|dev| {
+        !dev.is_started
+            && suspension
+                .disabled_bus_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&dev.instance_id))
+    });
+    if !still_disabled {
+        clear_breadcrumb();
+    }
+}
+
+/// Restores buses and services left paused by an interrupted Remote Play session.
+/// Returns `true` if a breadcrumb existed and recovery ran.
+pub fn recover_interrupted_session() -> bool {
+    let Some(saved) = load_breadcrumb() else { return false };
+    restore_virtual_gamepads(&saved);
+    true
+}
+
+/// Startup recovery: replays any interrupted Remote Play breadcrumb and ensures `ViGEmBus` is on.
+/// Returns `true` if any recovery action ran.
+pub fn recover_on_startup() -> bool {
+    let mut changed = recover_interrupted_session();
+    if !VirtualController::is_bus_present() {
+        changed |= ensure_vigembus_enabled();
+    }
+    changed
 }
 
 /// Ensures any installed `ViGEmBus` device node is enabled and waits briefly for its interface.
@@ -273,5 +359,19 @@ mod tests {
         assert!(find_processes("definitely-not-running-dsx.exe").is_empty());
         let _ = is_remote_play_running();
         assert!(!is_service_running("definitely-not-a-service-dsx"));
+    }
+
+    #[test]
+    fn test_breadcrumb_roundtrip() {
+        let orig = RemotePlaySuspension {
+            disabled_bus_ids: vec![r"ROOT\SYSTEM\0002".into(), r"ROOT\USB\0002".into()],
+            stopped_services: vec!["Parsec".into()],
+            reboot_required: true,
+        };
+        let json = serde_json::to_vec(&orig).unwrap();
+        let back: RemotePlaySuspension = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.disabled_bus_ids, orig.disabled_bus_ids);
+        assert_eq!(back.stopped_services, orig.stopped_services);
+        assert!(!back.reboot_required);
     }
 }

@@ -43,5 +43,8 @@ pub fn run_watchdog_wait(parent_pid: u32) {
     if !clean_exit {
         let _ = HidHideClient::clear_session_blacklist();
         let _ = HidHideClient::set_active(false);
+        if !crate::remote_play::is_remote_play_running() {
+            crate::remote_play::recover_interrupted_session();
+        }
     }
 }
