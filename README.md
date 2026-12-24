@@ -6,7 +6,10 @@
 
 **DSX-FOSS** is a lightweight (~575 KB, ~2 MB of private memory while running), 100% offline-capable, open-source Sony **DualSense (`054C:0CE6`)** and **DualSense Edge (`054C:0DF2`)** controller mapper and virtual gamepad emulator for Windows 10 & 11.
 
-![DSX-FOSS GUI](assets/screenshot.png)
+<p align="center">
+  <img src="assets/screenshot-dark.png" width="49%" alt="DSX-FOSS Dark Mode">
+  <img src="assets/screenshot-light.png" width="49%" alt="DSX-FOSS Light Mode">
+</p>
 
 ---
 
