@@ -2,7 +2,7 @@
 //! (`--uninstall`, registered in Windows "Installed apps") and sign-in autostart.
 
 use crate::controller_manager::AppConfig;
-use crate::driver_setup::{install_missing_drivers, ps_quote, DriverHealth};
+use crate::driver_setup::{install_missing_drivers, ps_quote, BusState, DriverHealth};
 use crate::hidhide::HidHideClient;
 use crate::updater::CURRENT_VERSION;
 use crate::win::{from_wide, is_elevated, reg_read_user, run_hidden, wide, Handle};
@@ -72,8 +72,11 @@ pub fn run_installer(silent: bool) {
     let target_exe = target_dir.join("dsx-foss.exe");
 
     if !silent {
-        let drv_note = if DriverHealth::check().all_ready() {
+        let drv = DriverHealth::check();
+        let drv_note = if drv.all_ready() {
             "- ViGEmBus & HidHide drivers: already installed"
+        } else if drv.vigem == BusState::Disabled && drv.hidhide_installed {
+            "- ViGEmBus & HidHide drivers: installed (ViGEmBus will be enabled)"
         } else {
             "- ViGEmBus & HidHide drivers: missing drivers will be installed"
         };

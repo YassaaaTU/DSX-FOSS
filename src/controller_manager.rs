@@ -4,6 +4,7 @@
 //! One thread, fully event-driven: it blocks on the HID read while a controller streams, or on a wake
 //! event (device change, settings change, tray command) while idle. It never busy-waits.
 
+use crate::driver_setup::{BusState, DriverHealth};
 use crate::dualsense::{
     player_leds_for_slot, BatteryStatus, DualSenseOutputState, DualSenseState, Lightbar, TransportType,
     TriggerPreset,
@@ -150,7 +151,7 @@ impl Default for RuntimeStatus {
             hidhide_active: false,
             vigem_slot: None,
             remote_play_mode_active: false,
-            status_text: "Starting...".into(),
+            status_text: "Waiting for DualSense controller...".into(),
         }
     }
 }
@@ -496,8 +497,18 @@ impl Worker {
             return None;
         }
         if self.pad.is_none() && !VirtualController::is_bus_present() {
-            self.error = Some("ViGEmBus driver missing - click 'Install Missing Drivers'".into());
-            return None;
+            if !self.remote_play_wanted() && remote_play::ensure_vigembus_enabled() {
+                crate::tray::notify_drivers_changed();
+            }
+            if !VirtualController::is_bus_present() {
+                self.error = Some(match DriverHealth::check().vigem {
+                    BusState::Disabled => "ViGEmBus driver is disabled - click 'Enable' under Tools",
+                    BusState::Missing => "ViGEmBus driver missing - click 'Install' under Tools",
+                    BusState::Ready => "ViGEmBus driver not ready",
+                }
+                .into());
+                return None;
+            }
         }
 
         let allow_bounce = self.cloak.active;

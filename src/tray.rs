@@ -6,7 +6,7 @@
 //! fonts, cards and toggle switches come from [`theme`] and follow the system theme live.
 
 use crate::controller_manager::{Notice, RuntimeStatus, SharedControllerState};
-use crate::driver_setup::{install_missing_drivers, DriverHealth};
+use crate::driver_setup::{install_missing_drivers, BusState, DriverHealth};
 use crate::dualsense::{BatteryStatus, Lightbar, TransportType, TriggerPreset};
 use crate::installer;
 use crate::theme::{self, Fonts, Palette};
@@ -168,7 +168,7 @@ const fn section(id: i32, card: usize, text: &'static str) -> Ctl {
 }
 const fn label(id: i32, card: usize, row: i32, control_w: i32, text: &'static str) -> Ctl {
     let (x, y, _) = CARDS[card];
-    ctl(id, Kind::Label, text, x + PAD, y + row * ROW, COL_W - 2 * PAD - control_w - 8, ROW)
+    ctl(id, Kind::Label, text, x + PAD, y + row * ROW + 2, COL_W - 2 * PAD - control_w - 8, ROW - 4)
 }
 /// Combo boxes are centered in their row once their real height is known.
 const fn combo(id: i32, card: usize, row: i32) -> Ctl {
@@ -273,7 +273,7 @@ thread_local! {
             connected: Cell::new(false),
             icon_small: Cell::new(ptr::null_mut()),
             icon_big: Cell::new(ptr::null_mut()),
-            drivers: Cell::new(DriverHealth { vigem_installed: false, hidhide_installed: false }),
+            drivers: Cell::new(DriverHealth { vigem: BusState::Missing, hidhide_installed: false }),
             autostart: Cell::new(false),
             jobs: Cell::new(0),
             msg_taskbar_created: Cell::new(0),
@@ -943,15 +943,20 @@ unsafe fn refresh(hwnd: HWND) {
     set_text(hwnd, IDC_BTN_REMOTE_PLAY, if rp { "Turn off" } else { "Turn on" });
 
     let (drivers, button) = if jobs & JOB_DRIVERS != 0 {
-        ("Installing drivers...", "Installing...")
+        if drv.vigem == BusState::Disabled && drv.hidhide_installed {
+            ("Enabling driver...", "Enabling...")
+        } else {
+            ("Installing drivers...", "Installing...")
+        }
     } else if st.remote_play_mode_active {
         ("Drivers paused for Remote Play", "Check")
     } else {
-        match (drv.vigem_installed, drv.hidhide_installed) {
-            (true, true) => ("Drivers installed", "Check"),
-            (false, true) => ("ViGEmBus driver missing", "Install"),
-            (true, false) => ("HidHide driver missing", "Install"),
-            (false, false) => ("Drivers missing", "Install"),
+        match (drv.vigem, drv.hidhide_installed) {
+            (BusState::Ready, true) => ("Drivers installed", "Check"),
+            (BusState::Disabled, true) => ("ViGEmBus driver disabled", "Enable"),
+            (BusState::Missing, true) => ("ViGEmBus driver missing", "Install"),
+            (BusState::Ready, false) => ("HidHide driver missing", "Install"),
+            (BusState::Disabled | BusState::Missing, false) => ("Drivers missing", "Install"),
         }
     };
     set_text(hwnd, IDC_LBL_DRIVERS, drivers);
