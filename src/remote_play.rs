@@ -3,19 +3,17 @@
 //! Sony PS Remote Play v9.0+ ("Theia" anti-tamper) intentionally crashes (`0xc0000005` / "Badware ViGemBus")
 //! when `ViGEmBus` or `nssvpd` is active, and requires direct uncloaked access to the physical DualSense.
 //! This module detects `RemotePlay.exe`, releases open `\\.\ViGEmBus` handles (`Parsec`,
-//! `Nefarius VirtualPad Driver Service`), disables the virtual gamepad buses via `pnputil.exe`,
+//! `Nefarius VirtualPad Driver Service`), disables the virtual gamepad buses via SetupAPI,
 //! uncloaks HidHide, and restores everything when PS Remote Play exits.
 
 use crate::hidhide::HidHideClient;
-use crate::pnp::DevInfoSet;
+use crate::pnp::{devnode_state, disable_device_node, enable_device_node, DevInfoSet};
+use crate::vigem::VirtualController;
 use crate::win::{from_wide, wide, Handle};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{mem, ptr};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_Status, SetupDiGetDeviceRegistryPropertyW, CM_PROB_DISABLED, CR_SUCCESS,
-    DIGCF_ALLCLASSES, DN_NEED_RESTART, DN_STARTED, SPDRP_SERVICE,
+    SetupDiGetDeviceRegistryPropertyW, DIGCF_ALLCLASSES, SPDRP_SERVICE,
 };
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -27,7 +25,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
     SERVICE_STOPPED,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, CREATE_NO_WINDOW, PROCESS_TERMINATE};
+use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
 #[derive(Debug, Clone)]
 pub struct VirtualBusDevice {
@@ -109,13 +107,7 @@ pub fn find_virtual_gamepad_bus_devices() -> Vec<VirtualBusDevice> {
                 return None;
             }
             let instance_id = set.instance_id(&dev)?;
-            let (mut status, mut problem) = (0u32, 0u32);
-            let cr = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev.DevInst, 0) };
-            let (is_started, needs_reboot) = if cr == CR_SUCCESS {
-                (status & DN_STARTED != 0 && problem != CM_PROB_DISABLED, status & DN_NEED_RESTART != 0)
-            } else {
-                (false, false)
-            };
+            let (is_started, _, needs_reboot) = devnode_state(dev.DevInst);
             Some(VirtualBusDevice { instance_id, service, is_started, needs_reboot })
         })
         .collect()
@@ -178,20 +170,6 @@ pub fn start_service_quiet(name: &str) {
     }
 }
 
-/// Runs `pnputil.exe <action> <instance_id>` without a console window; returns its exit code.
-pub fn run_pnputil(action: &str, instance_id: &str) -> i32 {
-    Command::new("pnputil.exe")
-        .args([action, instance_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .ok()
-        .and_then(|s| s.code())
-        .unwrap_or(-1)
-}
-
 /// Uncloaks HidHide, stops services holding open `\\.\ViGEmBus` handles (`Parsec`,
 /// `Nefarius VirtualPad Driver Service`), and disables virtual gamepad buses so Sony PS Remote Play
 /// will not crash and can use the physical DualSense directly.
@@ -219,19 +197,15 @@ pub fn suspend_virtual_gamepads_for_remote_play() -> RemotePlaySuspension {
             suspension.disabled_bus_ids.push(dev.instance_id.clone());
         }
         if dev.needs_reboot {
-            let _ = run_pnputil("/enable-device", &dev.instance_id);
+            enable_device_node(&dev.instance_id);
             std::thread::sleep(Duration::from_millis(150));
         }
-        let code = run_pnputil("/disable-device", &dev.instance_id);
-        let still_started = find_virtual_gamepad_bus_devices()
-            .into_iter()
-            .any(|d| d.instance_id.eq_ignore_ascii_case(&dev.instance_id) && d.is_started);
-
-        // 3010 = "reboot required": a handle was still open. Bounce once more now that it's released.
-        if code == 3010 || still_started {
-            let _ = run_pnputil("/enable-device", &dev.instance_id);
+        let (stopped, reboot) = disable_device_node(&dev.instance_id);
+        // A handle may have been closing as we disabled: bounce once if it stayed up or asked to reboot.
+        if !stopped || reboot {
+            enable_device_node(&dev.instance_id);
             std::thread::sleep(Duration::from_millis(150));
-            let _ = run_pnputil("/disable-device", &dev.instance_id);
+            disable_device_node(&dev.instance_id);
         }
     }
 
@@ -244,7 +218,7 @@ pub fn suspend_virtual_gamepads_for_remote_play() -> RemotePlaySuspension {
 /// Re-enables previously suspended virtual gamepad buses and restarts any stopped services.
 pub fn restore_virtual_gamepads(suspension: &RemotePlaySuspension) {
     for id in &suspension.disabled_bus_ids {
-        let _ = run_pnputil("/enable-device", id);
+        enable_device_node(id);
     }
     ensure_vigembus_enabled();
     std::thread::sleep(Duration::from_millis(250));
@@ -254,19 +228,23 @@ pub fn restore_virtual_gamepads(suspension: &RemotePlaySuspension) {
     }
 }
 
-/// Ensures any installed `ViGEmBus` device node is enabled. Returns `true` if any node was enabled.
+/// Ensures any installed `ViGEmBus` device node is enabled and waits briefly for its interface.
+/// Returns `true` if any node was enabled.
 pub fn ensure_vigembus_enabled() -> bool {
     let mut enabled_any = false;
     for dev in find_virtual_gamepad_bus_devices() {
         if dev.service.eq_ignore_ascii_case("vigembus")
             && !dev.is_started
-            && run_pnputil("/enable-device", &dev.instance_id) == 0
+            && enable_device_node(&dev.instance_id)
         {
             enabled_any = true;
         }
     }
     if enabled_any {
-        std::thread::sleep(Duration::from_millis(250));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !VirtualController::is_bus_present() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
     enabled_any
 }
