@@ -624,7 +624,7 @@ impl VirtualController {
         Ok(vc)
     }
 
-    pub fn is_bus_present() -> bool {
+    fn is_bus_present() -> bool {
         Self::find_vigem_bus_path().is_ok()
     }
 

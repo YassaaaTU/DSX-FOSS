@@ -19,7 +19,7 @@ mod win;
 use controller_manager::{spawn_controller_worker, SharedControllerState};
 use hidhide::HidHideClient;
 use std::ptr;
-use vigem::VirtualController;
+use vigem::BusState;
 use win::{is_elevated, wide, Handle};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -126,19 +126,17 @@ fn attach_console() {
 }
 
 fn print_status() {
+    println!("DSX-FOSS {}", updater::CURRENT_VERSION);
+    println!("ViGEmBus: {:?}", BusState::check());
+    println!("HidHide: {}", match (HidHideClient::is_present(), HidHideClient::get_active()) {
+        (false, _) => "Missing",
+        (true, Ok(true)) => "Ready, hiding devices",
+        (true, _) => "Ready",
+    });
     let controllers = pnp::enumerate_dualsense_devices();
-    println!("=== DSX-FOSS System Diagnostics ===");
-    println!("HidHide Driver Present : {}", HidHideClient::is_present());
-    println!("HidHide Cloaking Active: {}", HidHideClient::get_active().unwrap_or(false));
-    println!("ViGEmBus Driver Present: {}", VirtualController::is_bus_present());
-    println!("Physical DualSense Count: {}", controllers.len());
-    for (i, c) in controllers.iter().enumerate() {
-        println!(
-            "  [{i}] Model={} Transport={:?} InstanceId={}",
-            if c.is_edge { "DualSense Edge" } else { "DualSense" },
-            c.transport_hint,
-            c.instance_id
-        );
+    println!("Controllers: {}", controllers.len());
+    for c in controllers {
+        println!("  {} ({:?}) {}", if c.is_edge { "DualSense Edge" } else { "DualSense" }, c.transport_hint, c.instance_id);
     }
 }
 
