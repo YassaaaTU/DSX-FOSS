@@ -131,6 +131,8 @@ pub struct PadInfo {
     pub slot: Option<u32>,
     /// HidHide hides it from other apps.
     pub hidden: bool,
+    /// Another app has it open too, since before it was hidden.
+    pub shared: bool,
 }
 
 /// What the worker is doing.
@@ -158,7 +160,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct SharedControllerState {
     running: AtomicBool,
     reconnect: AtomicBool,
-    evict_bounce: AtomicBool,
+    evict: AtomicBool,
     remote_play_manual: AtomicBool,
     devices_changed: AtomicBool,
     disconnect: AtomicBool,
@@ -176,7 +178,7 @@ impl SharedControllerState {
         Arc::new(Self {
             running: AtomicBool::new(true),
             reconnect: AtomicBool::new(false),
-            evict_bounce: AtomicBool::new(false),
+            evict: AtomicBool::new(false),
             remote_play_manual: AtomicBool::new(false),
             devices_changed: AtomicBool::new(false),
             disconnect: AtomicBool::new(false),
@@ -198,11 +200,10 @@ impl SharedControllerState {
         self.wake.set();
     }
 
-    /// Closes and reopens the controller. `evict` also restarts its device node so apps that grabbed
-    /// it before HidHide was cloaking lose their handle.
+    /// Closes and reopens the controller. `evict` also makes other apps that have it open let go of it.
     pub fn request_reconnect(&self, evict: bool) {
         if evict {
-            self.evict_bounce.store(true, Relaxed);
+            self.evict.store(true, Relaxed);
         }
         self.reconnect.store(true, Relaxed);
         self.wake.set();
@@ -375,6 +376,8 @@ struct Worker {
     error: Option<String>,
     /// Re-scan known DualSense IDs and re-assert cloaking on the next loop.
     rescan: bool,
+    /// Made other apps let go of the controller since it could last be opened for this one alone.
+    evicted: bool,
 }
 
 impl Worker {
@@ -389,6 +392,7 @@ impl Worker {
             disconnected_since: None,
             error: None,
             rescan: true,
+            evicted: false,
         }
     }
 
@@ -404,8 +408,8 @@ impl Worker {
             }
 
             self.shared.reconnect.store(false, Relaxed);
-            let evict = self.shared.evict_bounce.swap(false, Relaxed);
-            self.rescan |= self.shared.devices_changed.swap(false, Relaxed) | evict;
+            self.evicted &= !self.shared.evict.swap(false, Relaxed);
+            self.rescan |= self.shared.devices_changed.swap(false, Relaxed);
 
             if !self.cfg.auto_cloak_hidhide {
                 self.cloak.release();
@@ -417,7 +421,7 @@ impl Worker {
                 self.pad = None;
             }
 
-            match self.open_controller(evict) {
+            match self.open_controller() {
                 Some((dev, hid)) => {
                     let started = Instant::now();
                     let end = self.run_session(&dev, &hid);
@@ -457,7 +461,7 @@ impl Worker {
     }
 
     /// Opens the first live DualSense and makes sure a virtual pad is plugged in for it.
-    fn open_controller(&mut self, evict: bool) -> Option<(DiscoveredDualSense, HidDevice)> {
+    fn open_controller(&mut self) -> Option<(DiscoveredDualSense, HidDevice)> {
         self.error = None;
         let candidates = pnp::enumerate_dualsense_devices();
         if candidates.is_empty() {
@@ -475,10 +479,7 @@ impl Worker {
             }
         }
 
-        let allow_bounce = self.cloak.active;
-        let (dev, hid) = candidates
-            .into_iter()
-            .find_map(|dev| pnp::open_dualsense(&dev, allow_bounce, evict && allow_bounce).ok().map(|h| (dev, h)))?;
+        let (dev, hid) = candidates.into_iter().find_map(|dev| self.open_dualsense(&dev).map(|hid| (dev, hid)))?;
 
         if self.pad.is_none() {
             match VirtualController::connect_and_plug(self.cfg.emulation_target) {
@@ -490,6 +491,41 @@ impl Worker {
             }
         }
         Some((dev, hid))
+    }
+
+    /// Opens a controller, for this app alone if possible.
+    ///
+    /// HidHide only stops apps from opening it. One that did so earlier keeps reading it, and games then
+    /// get every input twice, so it's made to let go. That's done once per controller, until it worked or
+    /// the user asks again, since it can take 5 s and unplug the controller for a moment.
+    fn open_dualsense(&mut self, dev: &DiscoveredDualSense) -> Option<HidDevice> {
+        let bluetooth = dev.transport_hint == TransportType::Bluetooth;
+        if bluetooth && !pnp::is_streaming(dev) {
+            return None;
+        }
+        let mut hid = HidDevice::open(dev, true);
+        if hid.is_none() && self.cloak.active && !mem::replace(&mut self.evicted, true) {
+            self.cloak.engage(); // It may have arrived just now.
+            if pnp::restart(dev) {
+                hid = HidDevice::open(dev, true);
+            } else if !bluetooth && pnp::replug(dev) {
+                return None; // Opened as soon as it's back.
+            }
+        }
+        self.evicted &= hid.is_none();
+        let hid = hid.or_else(|| HidDevice::open(dev, false))?;
+        if !hid.exclusive && self.cloak.active {
+            self.shared.post_notice(
+                "Games may see two controllers",
+                "Another app, such as Steam, still has the DualSense open. Restart that app, then click 'Fix now'."
+                    .into(),
+                true,
+            );
+        }
+        if bluetooth {
+            hid.request_full_bluetooth_reports();
+        }
+        Some(hid)
     }
 
     /// No controller: hold or release the virtual pad, report status, and sleep until the next poll.
@@ -583,6 +619,7 @@ impl Worker {
             target: pad.target_type(),
             slot: pad.get_xinput_user_index(),
             hidden: self.cloak.active,
+            shared: !hid.exclusive,
         };
         if let Some(s) = info.slot {
             output.player_leds = player_leds_for_slot(s);

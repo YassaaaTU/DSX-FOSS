@@ -19,13 +19,13 @@ Playing PC games with a Sony DualSense controller on Windows often suffers from 
 
 1. **Launcher & Online Dependencies:** Commercial controller utilities on Steam require the Steam client and/or an internet check just to launch, and older open-source mappers (`DS4Windows`, legacy `DualSenseX`) require heavy `.NET` runtimes and frequently break after Windows updates.
 2. **The "Double Controller / Double Input" Bug:** Games see *both* the physical USB/Bluetooth DualSense *and* the emulated Xbox 360 / DualShock 4 controller at the same time—causing menu skips, double button presses, or Player 1 being hijacked by an unmapped device.
-3. **Steam Input Hijacking:** When Steam starts before your mapper, `steam.exe` grabs the physical DualSense and blocks HidHide from cloaking it until the controller is physically unplugged and replugged.
+3. **Steam Input Hijacking:** HidHide only stops apps from *opening* a controller. When Steam starts before your mapper, `steam.exe` already has the DualSense open and keeps reading it until the controller is unplugged and replugged.
 4. **Stick Drift & Couch Co-Op Slot Collisions:** Aging DualSense potentiometers exhibit micro-drift near center, and remote Couch Co-Op guests connecting over **Parsec** can steal XInput Slot 0 (Player 1) if the host controller briefly disconnects.
 
 **DSX-FOSS solves all of these in a single, zero-dependency ~575 KB native Rust executable:**
 - **100% Offline & Standalone:** Statically linked (`+crt-static`). No Steam, no internet requirement, no `.NET`, and no `VCRedist` needed.
 - **Zero Double-Input (Automatic HidHide Cloaking):** Talks directly to `\\.\HidHide` via kernel IOCTLs, automatically cloaking your physical DualSense and whitelisting only `dsx-foss.exe`.
-- **Automatic Steam Eviction:** If Steam is already holding an open handle to your DualSense, DSX-FOSS automatically sanitizes the HidHide whitelist and issues a soft `CfgMgr32` PnP device restart (`DICS_PROPCHANGE`)—forcing `steam.exe` to drop its handle so your controller is cloaked without unplugging the USB cable.
+- **Automatic Steam Eviction:** If another app has the DualSense open from before it was hidden, DSX-FOSS restarts the device, which makes most apps let go. For one that doesn't, such as Steam, it unplugs the controller and plugs it back in, in software. Over Bluetooth that isn't possible, so it tells you to restart the app instead.
 - **Out-of-Process Crash Watchdog:** A dedicated lightweight watchdog (`dsx-foss.exe --watchdog <pid>`) waits on the main process kernel handle and guarantees HidHide cloaking is disabled if the app ever crashes or is killed via Task Manager.
 - **Built-In Radial Stick Anti-Drift:** True circular deadzone with smooth rescaling (`0%`, `3%`, `5% Default`, `8%`, `12%`, `15%`) that eliminates potentiometer stick drift without creating axial cross-snapping.
 - **Parsec Couch Co-Op Slot Pinning:** Pins the host's virtual Xbox 360 / DS4 controller on `ViGEmBus` Slot 0 (Player 1) and explicitly filters out remote Parsec/ViGEm virtual devices (`VID_045E&PID_028E`, `VID_054C&PID_05C4`) so remote friends always land cleanly on Player 2–4.

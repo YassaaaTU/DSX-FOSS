@@ -82,8 +82,8 @@ fn main() {
         return;
     }
 
-    // Administrator rights let DSX-FOSS restart the DualSense's device node to evict handles held by
-    // Steam or browsers, and pause ViGEmBus for PS Remote Play.
+    // Administrator rights let DSX-FOSS make Steam and other apps let go of the DualSense, and pause
+    // ViGEmBus for PS Remote Play.
     if !has("--no-elevate") && !is_elevated() && relaunch_as_administrator(&args) {
         return;
     }

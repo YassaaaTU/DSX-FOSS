@@ -903,7 +903,12 @@ fn status_text(st: &RuntimeStatus) -> (&'static str, String) {
         (EmulationTarget::Xbox360, Some(slot)) => format!("Player {}", slot + 1),
         (EmulationTarget::Xbox360, None) => "Xbox 360".into(),
     });
-    parts.push(if pad.hidden { "Hidden from other apps" } else { "Visible to all apps" }.into());
+    let access = match (pad.hidden, pad.shared) {
+        (true, false) => "Hidden from other apps",
+        (true, true) => "Another app still has it open",
+        (false, _) => "Visible to all apps",
+    };
+    parts.push(access.into());
     (if pad.edge { "DualSense Edge" } else { "DualSense" }, parts.join("  \u{00B7}  "))
 }
 

@@ -1,25 +1,26 @@
-//! Plug-and-Play DualSense discovery, HID handle setup, and automatic Steam / browser handle
-//! eviction (exclusive-open probe + `DICS_PROPCHANGE` device restart).
+//! Plug-and-Play side of the DualSense: finding and opening it, making other apps let go of it, and
+//! turning it off over Bluetooth.
 
 use crate::dualsense::TransportType;
 use crate::win::{from_wide, wide, Event, Handle, SHARED};
 use std::ffi::c_void;
 use std::time::Duration;
-use std::{mem, ptr};
+use std::{mem, ptr, thread};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CM_Query_And_Remove_SubTreeW,
-    CM_Reenumerate_DevNode, CM_Setup_DevNode, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
-    SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW, CM_REMOVE_NO_RESTART,
-    CM_SETUP_DEVNODE_READY, CM_SETUP_DEVNODE_RESET, CR_SUCCESS, DICS_FLAG_GLOBAL, DICS_PROPCHANGE,
-    DIF_PROPERTYCHANGE, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_CLASSINSTALL_HEADER,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
+    CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_IDW, CM_Get_Parent,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, CM_DISABLE_UI_NOT_OK, CM_DRP_ADDRESS,
+    CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidP_GetCaps, HIDP_CAPS, HIDP_STATUS_SUCCESS,
+};
+use windows_sys::Win32::Devices::Usb::{
+    GUID_DEVINTERFACE_USB_HUB, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, IOCTL_USB_HUB_CYCLE_PORT,
+    USB_CYCLE_PORT_PARAMS, USB_NODE_CONNECTION_INFORMATION_EX,
 };
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, FILE_FLAG_OVERLAPPED};
@@ -139,7 +140,9 @@ fn hid_guid() -> GUID {
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredDualSense {
-    pub device_path: String,
+    /// Its device node, valid while it's connected.
+    node: u32,
+    device_path: String,
     pub instance_id: String,
     pub parent_instance_id: String,
     pub is_edge: bool,
@@ -204,7 +207,14 @@ pub fn enumerate_dualsense_devices() -> Vec<DiscoveredDualSense> {
             let parent_instance_id = parent_instance_id(dev.DevInst).unwrap_or_default();
             let (is_edge, transport_hint) =
                 DiscoveredDualSense::matches_dualsense_instance(&instance_id, &parent_instance_id)?;
-            Some(DiscoveredDualSense { device_path, instance_id, parent_instance_id, is_edge, transport_hint })
+            Some(DiscoveredDualSense {
+                node: dev.DevInst,
+                device_path,
+                instance_id,
+                parent_instance_id,
+                is_edge,
+                transport_hint,
+            })
         })
         .partition(|d| d.transport_hint == TransportType::Usb);
     usb.extend(bluetooth);
@@ -244,92 +254,86 @@ pub fn known_dualsense_ids() -> Vec<String> {
     ids
 }
 
-fn parent_instance_id(dev_inst: u32) -> Option<String> {
-    let mut parent = 0u32;
-    if unsafe { CM_Get_Parent(&mut parent, dev_inst, 0) } != CR_SUCCESS {
-        return None;
-    }
+fn parent(node: u32) -> Option<u32> {
+    let mut parent = 0;
+    (unsafe { CM_Get_Parent(&mut parent, node, 0) } == CR_SUCCESS).then_some(parent)
+}
+
+fn parent_instance_id(node: u32) -> Option<String> {
     let mut buf = [0u16; 256];
-    if unsafe { CM_Get_Device_IDW(parent, buf.as_mut_ptr(), buf.len() as u32, 0) } != CR_SUCCESS {
-        return None;
-    }
-    Some(from_wide(&buf))
+    let ok = unsafe { CM_Get_Device_IDW(parent(node)?, buf.as_mut_ptr(), buf.len() as u32, 0) } == CR_SUCCESS;
+    ok.then(|| from_wide(&buf))
 }
 
-fn open_device_info(instance_id: &str) -> Option<(DevInfoSet, SP_DEVINFO_DATA)> {
-    let set = unsafe { SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut()) };
-    if set == INVALID_HANDLE_VALUE as HDEVINFO {
-        return None;
-    }
-    let set = DevInfoSet(set);
-    let mut dev = empty_devinfo();
-    let ok = unsafe {
-        SetupDiOpenDeviceInfoW(set.raw(), wide(instance_id).as_ptr(), ptr::null_mut(), 0, &mut dev)
-    };
-    (ok != 0).then_some((set, dev))
-}
-
-fn prop_change(set: &DevInfoSet, dev: &SP_DEVINFO_DATA, state_change: u32, scope: u32) -> bool {
-    let params = SP_PROPCHANGE_PARAMS {
-        ClassInstallHeader: SP_CLASSINSTALL_HEADER {
-            cbSize: mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
-            InstallFunction: DIF_PROPERTYCHANGE,
-        },
-        StateChange: state_change,
-        Scope: scope,
-        HwProfile: 0,
-    };
+/// Restarts a controller's device, for which every app has to let go of it. Windows 11 itself (Explorer
+/// and DWM) does, since it opens every gamepad that isn't hidden. An app that doesn't, such as Steam, makes
+/// Windows refuse the restart after about 5 s; then nothing changes and this returns `false`.
+pub fn restart(dev: &DiscoveredDualSense) -> bool {
     unsafe {
-        SetupDiSetClassInstallParamsW(
-            set.raw(),
-            dev,
-            &params.ClassInstallHeader,
-            mem::size_of::<SP_PROPCHANGE_PARAMS>() as u32,
-        ) != 0
-            && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set.raw(), dev) != 0
+        CM_Disable_DevNode(dev.node, CM_DISABLE_UI_NOT_OK) == CR_SUCCESS
+            && CM_Enable_DevNode(dev.node, 0) == CR_SUCCESS
     }
 }
 
-/// Restarts a device node in place so Windows tears down every open handle to it.
-///
-/// HidHide only filters `CreateFileW`, so an app that opened the DualSense before we enabled cloaking
-/// keeps reading it. Restarting the node drops that handle; when the node returns ~150 ms later,
-/// HidHide denies the app's reopen while our whitelisted process claims it.
-pub fn restart_hid_device_node(instance_id: &str) -> bool {
-    // 1. SetupAPI DIF_PROPERTYCHANGE / DICS_PROPCHANGE (stop + start), located directly by instance ID.
-    if let Some((set, dev)) = open_device_info(instance_id) {
-        if prop_change(&set, &dev, DICS_PROPCHANGE, DICS_FLAG_GLOBAL) {
-            return true;
+/// Unplugs a USB controller and plugs it back in, in software. Every app loses it, and if HidHide hides it
+/// none can open it when it returns, about a second later. Needs administrator rights.
+pub fn replug(dev: &DiscoveredDualSense) -> bool {
+    let Some((hub, port)) = usb_port(dev) else { return false };
+    let mut params = USB_CYCLE_PORT_PARAMS { ConnectionIndex: port, StatusReturned: 0 };
+    let done = unsafe { hub.ioctl(IOCTL_USB_HUB_CYCLE_PORT, &{ params }, &mut params) }.is_ok();
+    // The old device lingers for a moment; wait it out (2 s at most) so it isn't taken for the new one.
+    for _ in 0..200 {
+        if !done || Handle::open_device(&dev.device_path, SHARED, 0).is_err() {
+            break;
         }
+        thread::sleep(Duration::from_millis(10));
     }
+    done
+}
 
-    // 2. CfgMgr32 remove + reset + re-enumerate.
-    let id_w = wide(instance_id);
-    let mut dev_inst = 0u32;
-    if unsafe { CM_Locate_DevNodeW(&mut dev_inst, id_w.as_ptr(), 0) } != CR_SUCCESS {
-        return false;
+/// The hub that a USB controller is plugged into and the number of its port there.
+fn usb_port(dev: &DiscoveredDualSense) -> Option<(Handle, u32)> {
+    let set = DevInfoSet::new(Some(&GUID_DEVINTERFACE_USB_HUB), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)?;
+    let hubs: Vec<_> = set.interfaces(&GUID_DEVINTERFACE_USB_HUB).collect();
+    // The HID device belongs to the USB device in a port of the closest hub above it.
+    let mut node = dev.node;
+    let hub = loop {
+        let parent = parent(node)?;
+        if let Some((path, _)) = hubs.iter().find(|(_, hub)| hub.DevInst == parent) {
+            break Handle::open_device(path, SHARED, 0).ok()?;
+        }
+        node = parent;
+    };
+    let (mut port, mut len) = (0u32, mem::size_of::<u32>() as u32);
+    let port_ptr = (&mut port as *mut u32).cast();
+    if unsafe { CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_ADDRESS, ptr::null_mut(), port_ptr, &mut len, 0) } != CR_SUCCESS {
+        return None;
     }
-    unsafe {
-        CM_Query_And_Remove_SubTreeW(dev_inst, ptr::null_mut(), ptr::null_mut(), 0, CM_REMOVE_NO_RESTART);
-        CM_Setup_DevNode(dev_inst, CM_SETUP_DEVNODE_RESET);
-        CM_Setup_DevNode(dev_inst, CM_SETUP_DEVNODE_READY);
-        CM_Reenumerate_DevNode(dev_inst, 0) == CR_SUCCESS
-    }
+    // Ask the hub what is in that port, so that no other device can ever get cut off.
+    let mut info: USB_NODE_CONNECTION_INFORMATION_EX = unsafe { mem::zeroed() };
+    info.ConnectionIndex = port;
+    unsafe { hub.ioctl(IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, &{ info }, &mut info) }.ok()?;
+    let (vid, pid) = (info.DeviceDescriptor.idVendor, info.DeviceDescriptor.idProduct);
+    (vid == 0x054C && matches!(pid, 0x0CE6 | 0x0DF2)).then_some((hub, port))
 }
 
 /// An open overlapped HID handle plus the report sizes Windows requires for `ReadFile`/`WriteFile`.
 pub struct HidDevice {
     handle: Handle,
+    /// Whether no other app has the controller open.
+    pub exclusive: bool,
     pub input_len: usize,
     pub output_len: usize,
     pub feature_len: usize,
 }
 
 impl HidDevice {
-    fn open(path: &str, share_mode: u32) -> Result<Self, u32> {
-        let handle = Handle::open_device(path, share_mode, FILE_FLAG_OVERLAPPED)?;
+    /// `exclusive` succeeds only if no other app has the controller open, and keeps it that way.
+    pub fn open(dev: &DiscoveredDualSense, exclusive: bool) -> Option<Self> {
+        let share_mode = if exclusive { 0 } else { SHARED };
+        let handle = Handle::open_device(&dev.device_path, share_mode, FILE_FLAG_OVERLAPPED).ok()?;
         let (input_len, output_len, feature_len) = report_lengths(handle.raw()).unwrap_or((0, 0, 0));
-        Ok(Self { handle, input_len, output_len, feature_len })
+        Some(Self { handle, exclusive, input_len, output_len, feature_len })
     }
 
     pub fn raw(&self) -> HANDLE {
@@ -338,7 +342,7 @@ impl HidDevice {
 
     /// Reading the calibration feature report (`0x05`) switches a Bluetooth DualSense from the 10-byte
     /// compatibility report (`0x01`) to the full 78-byte report (`0x31`) with IMU, touchpad and battery.
-    fn request_full_bluetooth_reports(&self) {
+    pub fn request_full_bluetooth_reports(&self) {
         let mut buf = vec![0u8; self.feature_len.max(64)];
         buf[0] = 0x05;
         unsafe {
@@ -361,50 +365,6 @@ fn report_lengths(h: HANDLE) -> Option<(usize, usize, usize)> {
         caps.OutputReportByteLength as usize,
         caps.FeatureReportByteLength as usize,
     ))
-}
-
-/// Opens a DualSense for exclusive overlapped I/O.
-///
-/// If another app (Steam, a browser's Gamepad API) already holds a handle, the exclusive open fails
-/// with `ERROR_SHARING_VIOLATION`; with `allow_bounce` (HidHide cloaking on) we restart the device node
-/// to evict it and retry. HidHide must already be cloaking the device so the app cannot reopen it.
-pub fn open_dualsense(dev: &DiscoveredDualSense, allow_bounce: bool, force_bounce: bool) -> Result<HidDevice, String> {
-    let bluetooth = dev.transport_hint == TransportType::Bluetooth;
-
-    // Windows 11 keeps paired Bluetooth pads "present" while they are switched off; only touch
-    // (and possibly restart) a node that is actually streaming.
-    if bluetooth && !is_streaming(&dev.device_path, 220) {
-        return Err("Bluetooth DualSense is asleep or out of range".into());
-    }
-
-    let mut path = dev.device_path.clone();
-    let mut opened = if force_bounce { Err(0) } else { HidDevice::open(&path, 0) };
-
-    if opened.is_err() && allow_bounce {
-        restart_hid_device_node(&dev.instance_id);
-        std::thread::sleep(Duration::from_millis(400));
-        // The interface path can change when the node is re-enumerated.
-        if let Some(fresh) = enumerate_dualsense_devices()
-            .into_iter()
-            .find(|d| d.instance_id.eq_ignore_ascii_case(&dev.instance_id))
-        {
-            path = fresh.device_path;
-        }
-        opened = HidDevice::open(&path, 0);
-    }
-
-    // A Windows-internal client can still hold the device: fall back to shared access
-    // (HidHide keeps blocking every non-whitelisted user-mode app either way).
-    let device = match opened {
-        Ok(device) => device,
-        Err(_) => HidDevice::open(&path, SHARED)
-            .map_err(|e| format!("Failed to open DualSense HID handle (Win32 error {e})"))?,
-    };
-
-    if bluetooth {
-        device.request_full_bluetooth_reports();
-    }
-    Ok(device)
 }
 
 /// Local Bluetooth radios register `GUID_BLUETOOTH_RADIO_INTERFACE` (current drivers) or
@@ -446,12 +406,10 @@ pub fn disconnect_bluetooth(address: u64) -> Result<(), String> {
     Err(error.map_or_else(|| "no Bluetooth radio found".into(), |e| format!("Bluetooth error {e}")))
 }
 
-/// Returns `true` if the HID device delivers an input report within `timeout_ms`. Tells a live
-/// Bluetooth DualSense apart from a powered-off "ghost" node without ever blocking longer than that.
-pub fn is_streaming(device_path: &str, timeout_ms: u32) -> bool {
-    let Ok(device) = HidDevice::open(device_path, SHARED) else {
-        return false;
-    };
+/// Whether the controller sends an input report within 220 ms. Windows 11 keeps paired Bluetooth pads
+/// "present" while they are switched off.
+pub fn is_streaming(dev: &DiscoveredDualSense) -> bool {
+    let Some(device) = HidDevice::open(dev, false) else { return false };
     let Some(event) = Event::new(true) else { return false };
     let mut buf = vec![0u8; device.input_len.max(128)];
     let mut ov: OVERLAPPED = unsafe { mem::zeroed() };
@@ -464,7 +422,7 @@ pub fn is_streaming(device_path: &str, timeout_ms: u32) -> bool {
         if GetLastError() != ERROR_IO_PENDING {
             return false;
         }
-        if !event.wait(Duration::from_millis(timeout_ms as u64)) {
+        if !event.wait(Duration::from_millis(220)) {
             CancelIoEx(device.raw(), &ov);
         }
         // Wait for completion (or for the cancel to land) before `ov`/`buf` go out of scope.
@@ -505,6 +463,13 @@ mod tests {
             DiscoveredDualSense::matches_dualsense_instance(r"HID\VID_054C&PID_0CE6\1&2233", r"PARSEC\VUD\0000"),
             None
         );
+    }
+
+    #[test]
+    fn test_live_usb_port_lookup() {
+        for dev in enumerate_dualsense_devices().iter().filter(|dev| dev.transport_hint == TransportType::Usb) {
+            assert!(usb_port(dev).is_some(), "no USB port found for {}", dev.instance_id);
+        }
     }
 
     #[test]
