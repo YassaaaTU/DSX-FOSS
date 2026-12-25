@@ -121,8 +121,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          # Shown above the list of changes.
+          NOTES: |
+            | File | |
+            | :--- | :--- |
+            | `DSX-FOSS-${{ github.ref_name }}-Setup.exe` | Installs DSX-FOSS and missing drivers (recommended) |
+            | `dsx-foss.exe` | Runs without installation |
+            | `DSX-FOSS-${{ github.ref_name }}-Windows-x64.zip` | Both, with the README and the license |
+
+            DSX-FOSS isn't code-signed, so Windows SmartScreen may warn about it. [How to check your download](https://github.com/${{ github.repository }}#is-the-download-safe)
         run: |
-          flags=(--draft --verify-tag --title "DSX-FOSS $TAG" --generate-notes)
+          flags=(--draft --verify-tag --title "DSX-FOSS $TAG" --notes "$NOTES" --generate-notes)
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" dist/* "${flags[@]}"
           gh release edit "$TAG" --draft=false
