@@ -1,0 +1,36 @@
+name: Bug report
+description: Something in DSX-FOSS doesn't work as it should
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. Name the game or app if it matters.
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: How is the controller connected?
+      options:
+        - USB
+        - Bluetooth
+        - Both ways have the problem
+        - It isn't connected
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Status
+      description: >-
+        What `dsx-foss.exe --status` prints. Open a terminal in the folder of `dsx-foss.exe`, which is
+        `%LOCALAPPDATA%\Programs\DSX-FOSS` if you used Setup.
+      render: text
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Windows version
+      description: Press Win + R and run `winver`.
+      placeholder: Windows 11 24H2 (26100)
+    validations:
+      required: true
