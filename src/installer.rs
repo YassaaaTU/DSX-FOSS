@@ -8,13 +8,14 @@ use crate::vigem::BusState;
 use crate::win::{data_dir, from_wide, is_elevated, reg_read_user, run_hidden, run_powershell, system32, wide, Handle};
 use std::env;
 use std::fs;
+use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
@@ -34,12 +35,10 @@ pub fn is_invoked_as_installer(args: &[String]) -> bool {
         .is_some_and(|stem| stem.contains("setup") || stem.contains("installer"))
 }
 
-pub fn install_dir() -> PathBuf {
-    env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("Programs")
-        .join(APP_NAME)
+/// `C:\Program Files\DSX-FOSS`. Windows starts DSX-FOSS as administrator at sign-in, so other programs must
+/// not be able to replace it.
+fn install_dir() -> PathBuf {
+    env::var_os("ProgramFiles").map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from).join(APP_NAME)
 }
 
 fn ask(text: &str, title: &str) -> bool {
@@ -66,8 +65,8 @@ pub fn stop_running_instance() {
     run_hidden("taskkill.exe", &["/F", "/IM", "dsx-foss.exe", "/FI", &not_me]);
 }
 
-/// Runs the interactive (or `/S` silent) installation.
-pub fn run_installer(silent: bool) {
+/// Installs DSX-FOSS, or updates it. Expects to be elevated already. Returns whether it's installed.
+pub fn run_installer(silent: bool) -> bool {
     let target_dir = install_dir();
     let target_exe = target_dir.join("dsx-foss.exe");
 
@@ -91,32 +90,23 @@ pub fn run_installer(silent: bool) {
             target_dir.display()
         );
         if !ask(&prompt, &format!("DSX-FOSS v{CURRENT_VERSION} Setup")) {
-            return;
+            return false;
         }
     }
 
     stop_running_instance();
 
-    if let Err(e) = fs::create_dir_all(&target_dir) {
-        show_msg(&format!("Failed to create {}: {e}", target_dir.display()), silent);
-        return;
+    if let Err(e) = copy_program(&target_dir, &target_exe) {
+        show_msg(&format!("Failed to copy DSX-FOSS to {}: {e}", target_exe.display()), silent);
+        return false;
     }
-    if let Ok(current_exe) = env::current_exe() {
-        if current_exe != target_exe {
-            // A running copy can be renamed but not overwritten.
-            let old_exe = target_dir.join("dsx-foss.old.exe");
-            let _ = fs::rename(&target_exe, &old_exe);
-            if let Err(e) = fs::copy(&current_exe, &target_exe) {
-                let _ = fs::rename(&old_exe, &target_exe);
-                show_msg(&format!("Failed to copy DSX-FOSS to {}: {e}", target_exe.display()), silent);
-                return;
-            }
-            let _ = fs::remove_file(&old_exe);
-        }
-    }
-
     create_shortcuts(&target_exe);
     register_uninstaller(&target_dir, &target_exe);
+    // "Start with Windows" may still start a portable copy.
+    if autostart_enabled() && create_logon_task(&target_exe).is_ok() {
+        let _ = set_run_value(false);
+    }
+
     let restart = !DriverHealth::check().all_ready() && install_missing_drivers() == Ok(true);
     let _ = Command::new(&target_exe).spawn();
 
@@ -128,12 +118,29 @@ pub fn run_installer(silent: bool) {
         ),
         silent,
     );
+    true
 }
 
-/// Runs the uninstaller (`dsx-foss.exe --uninstall`). Expects to be elevated already.
-pub fn run_uninstaller(silent: bool) {
+/// Copies this program to `exe`. If that fails, an installed version stays.
+fn copy_program(dir: &Path, exe: &Path) -> io::Result<()> {
+    // Not `fs::copy`, which also copies the mark of a downloaded file: SmartScreen would ask again.
+    let program = fs::read(env::current_exe()?)?;
+    fs::create_dir_all(dir)?;
+    // A running program can be renamed but not overwritten.
+    let old = dir.join("dsx-foss.old.exe");
+    let _ = fs::rename(exe, &old);
+    if let Err(e) = fs::write(exe, program) {
+        let _ = fs::rename(&old, exe);
+        return Err(e);
+    }
+    let _ = fs::remove_file(old);
+    Ok(())
+}
+
+/// Removes DSX-FOSS. Expects to be elevated already. Returns whether it's removed.
+pub fn run_uninstaller(silent: bool) -> bool {
     if !silent && !ask("Uninstall DSX-FOSS and uncloak all controllers?", "Uninstall DSX-FOSS") {
-        return;
+        return false;
     }
 
     stop_running_instance();
@@ -149,7 +156,7 @@ pub fn run_uninstaller(silent: bool) {
     }
 
     remove_shortcuts();
-    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_SUBKEY).as_ptr()) };
+    unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide(UNINSTALL_SUBKEY).as_ptr()) };
     if let Some(dir) = data_dir() {
         let _ = fs::remove_dir_all(dir);
     }
@@ -166,12 +173,13 @@ pub fn run_uninstaller(silent: bool) {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
+    true
 }
 
 fn create_shortcuts(target_exe: &Path) {
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
-         foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {{ \
+         foreach ($dir in [Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('CommonDesktopDirectory')) {{ \
            $s = $ws.CreateShortcut((Join-Path $dir 'DSX-FOSS.lnk')); $s.TargetPath = {exe}; \
            $s.Description = 'DSX-FOSS DualSense Controller Manager'; $s.Save() }}",
         exe = ps_quote(&target_exe.to_string_lossy())
@@ -180,7 +188,7 @@ fn create_shortcuts(target_exe: &Path) {
 }
 
 fn remove_shortcuts() {
-    let script = "foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) { \
+    let script = "foreach ($dir in [Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('CommonDesktopDirectory')) { \
                   Remove-Item -LiteralPath (Join-Path $dir 'DSX-FOSS.lnk') -Force -ErrorAction SilentlyContinue }";
     run_powershell(script);
 }
@@ -189,7 +197,7 @@ fn register_uninstaller(target_dir: &Path, target_exe: &Path) {
     unsafe {
         let mut hkey = ptr::null_mut();
         if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            HKEY_LOCAL_MACHINE,
             wide(UNINSTALL_SUBKEY).as_ptr(),
             0,
             ptr::null(),
@@ -312,8 +320,7 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-fn create_logon_task() -> Result<(), String> {
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
+fn create_logon_task(exe: &Path) -> Result<(), String> {
     let user = match (env::var("USERDOMAIN"), env::var("USERNAME")) {
         (Ok(domain), Ok(name)) => format!("{domain}\\{name}"),
         (_, Ok(name)) => name,
@@ -354,7 +361,7 @@ fn create_logon_task() -> Result<(), String> {
 /// Turns sign-in autostart on or off. Prefers the elevated scheduled task; falls back to `Run`.
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     if enable {
-        if create_logon_task().is_ok() {
+        if env::current_exe().is_ok_and(|exe| create_logon_task(&exe).is_ok()) {
             return set_run_value(false);
         }
         return set_run_value(true);

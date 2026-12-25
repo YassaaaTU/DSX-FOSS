@@ -23,7 +23,7 @@ body:
       label: Status
       description: >-
         What `dsx-foss.exe --status` prints. Open a terminal in the folder of `dsx-foss.exe`, which is
-        `%LOCALAPPDATA%\Programs\DSX-FOSS` if you used Setup.
+        `C:\Program Files\DSX-FOSS` if you used Setup.
       render: text
     validations:
       required: true

@@ -76,27 +76,26 @@ fn main() {
         return;
     }
 
-    let silent = has("/S") || has("--silent");
     let uninstall = has("--uninstall");
-    if !uninstall && installer::is_invoked_as_installer(&args) {
-        installer::run_installer(silent);
-        return;
-    }
+    let install = !uninstall && installer::is_invoked_as_installer(&args);
 
     // Already running: bring that window forward instead of elevating and starting a second copy.
-    if !uninstall && tray::signal_running_instance(tray::CMD_SHOW).is_some() {
+    if !install && !uninstall && tray::signal_running_instance(tray::CMD_SHOW).is_some() {
         return;
     }
 
-    // Administrator rights let DSX-FOSS make Steam and other apps let go of the DualSense, and pause
-    // ViGEmBus for PS Remote Play.
+    // Administrator rights let Setup write to Program Files, and DSX-FOSS make Steam and other apps let go
+    // of the DualSense and pause ViGEmBus for PS Remote Play.
     if !has("--no-elevate") && !is_elevated() && relaunch_as_administrator(&args) {
         return;
     }
 
-    if uninstall {
-        installer::run_uninstaller(silent);
-        return;
+    if install || uninstall {
+        let silent = has("/S") || has("--silent");
+        // Not elevated here: the UAC prompt was declined.
+        let done = is_elevated()
+            && if install { installer::run_installer(silent) } else { installer::run_uninstaller(silent) };
+        std::process::exit(i32::from(!done));
     }
 
     let Some(_instance) = acquire_single_instance() else {
