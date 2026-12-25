@@ -11,10 +11,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
-    // WinHTTP (and the TLS stack it pulls in) is only needed by the short-lived update-check helper and
-    // by driver downloads: delay-load it so the long-running app never maps it.
+    // Load what the long-running app doesn't need on first use: WinHTTP with its TLS stack (update-check
+    // helper, driver downloads) and comctl32 (Setup's dialogs).
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winhttp.dll");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:comctl32.dll");
         println!("cargo:rustc-link-lib=delayimp");
         // Load DLLs from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32). Windows would look next to the program
         // first, so one planted in the Downloads folder could run in Setup, as administrator.

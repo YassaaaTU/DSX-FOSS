@@ -1,24 +1,25 @@
 //! Self-contained installer (`--install`, `/S`, or launched as `*Setup*.exe`), uninstaller
 //! (`--uninstall`, registered in Windows "Installed apps") and sign-in autostart.
 
-use crate::driver_setup::{install_missing_drivers, ps_quote, DriverHealth};
+use crate::driver_setup::{install_missing_drivers, ps_quote};
 use crate::hidhide::HidHideClient;
 use crate::updater::CURRENT_VERSION;
-use crate::vigem::BusState;
 use crate::win::{data_dir, from_wide, is_elevated, reg_read_user, run_hidden, run_powershell, system32, wide, Handle};
-use std::env;
-use std::fs;
-use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr;
+use std::{env, fs, io, mem, ptr};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
+use windows_sys::Win32::UI::Controls::{
+    TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON,
+    TDF_ALLOW_DIALOG_CANCELLATION,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DSX-FOSS";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -41,16 +42,28 @@ fn install_dir() -> PathBuf {
     env::var_os("ProgramFiles").map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from).join(APP_NAME)
 }
 
-fn ask(text: &str, title: &str) -> bool {
-    unsafe { MessageBoxW(ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
-}
-
-fn show_msg(text: &str, silent: bool) {
-    if !silent {
-        unsafe {
-            MessageBoxW(ptr::null_mut(), wide(text).as_ptr(), wide("DSX-FOSS Setup").as_ptr(), MB_OK | MB_ICONINFORMATION);
-        }
+/// Shows a native dialog. With an `action` it's a question: `true` if that button was pressed, not Cancel.
+fn dialog(heading: &str, text: &str, action: Option<&str>) -> bool {
+    const ACTION: i32 = 100;
+    let (title, heading, text) = (wide("DSX-FOSS Setup"), wide(heading), wide(text));
+    let label = wide(action.unwrap_or_default());
+    let button = TASKDIALOG_BUTTON { nButtonID: ACTION, pszButtonText: label.as_ptr() };
+    let mut pressed = 0;
+    unsafe {
+        let mut config: TASKDIALOGCONFIG = mem::zeroed();
+        config.cbSize = mem::size_of::<TASKDIALOGCONFIG>() as u32;
+        config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+        config.hInstance = GetModuleHandleW(ptr::null());
+        config.Anonymous1.pszMainIcon = ptr::without_provenance(1); // the program's icon, see build.rs
+        config.pszWindowTitle = title.as_ptr();
+        config.pszMainInstruction = heading.as_ptr();
+        config.pszContent = text.as_ptr();
+        config.dwCommonButtons = if action.is_some() { TDCBF_CANCEL_BUTTON } else { TDCBF_CLOSE_BUTTON };
+        config.cButtons = action.is_some().into();
+        config.pButtons = &button;
+        TaskDialogIndirect(&config, &mut pressed, ptr::null_mut(), ptr::null_mut());
     }
+    pressed == ACTION
 }
 
 /// Asks a running DSX-FOSS to quit cleanly (so it uncloaks the controller and unplugs its virtual
@@ -67,57 +80,50 @@ pub fn stop_running_instance() {
 
 /// Installs DSX-FOSS, or updates it. Expects to be elevated already. Returns whether it's installed.
 pub fn run_installer(silent: bool) -> bool {
-    let target_dir = install_dir();
-    let target_exe = target_dir.join("dsx-foss.exe");
-
-    if !silent {
-        let drv = DriverHealth::check();
-        let drv_note = if drv.all_ready() {
-            "- ViGEmBus & HidHide drivers: already installed"
-        } else if drv.vigem == BusState::Disabled && drv.hidhide_installed {
-            "- ViGEmBus & HidHide drivers: installed (ViGEmBus will be enabled)"
-        } else {
-            "- ViGEmBus & HidHide drivers: missing drivers will be installed"
-        };
-        let prompt = format!(
-            "Welcome to DSX-FOSS v{CURRENT_VERSION} Setup!\n\n\
-             This will:\n\
-             - Install DSX-FOSS to:\n  {}\n\
-             - Create Start Menu & Desktop shortcuts\n\
-             - Register it in Windows Installed apps\n\
-             {drv_note}\n\n\
-             Install DSX-FOSS now?",
-            target_dir.display()
-        );
-        if !ask(&prompt, &format!("DSX-FOSS v{CURRENT_VERSION} Setup")) {
-            return false;
-        }
+    let dir = install_dir();
+    let exe = dir.join("dsx-foss.exe");
+    if !silent
+        && !dialog(
+            &format!("Install DSX-FOSS {CURRENT_VERSION}?"),
+            &format!(
+                "Setup copies it to {}, adds shortcuts, and installs the ViGEmBus and HidHide drivers by \
+                 Nefarius if they're missing.",
+                dir.display()
+            ),
+            Some("Install"),
+        )
+    {
+        return false;
     }
 
     stop_running_instance();
-
-    if let Err(e) = copy_program(&target_dir, &target_exe) {
-        show_msg(&format!("Failed to copy DSX-FOSS to {}: {e}", target_exe.display()), silent);
+    if let Err(e) = copy_program(&dir, &exe) {
+        if !silent {
+            dialog("DSX-FOSS couldn't be installed", &format!("{}: {e}", exe.display()), None);
+        }
         return false;
     }
-    create_shortcuts(&target_exe);
-    register_uninstaller(&target_dir, &target_exe);
+    create_shortcuts(&exe);
+    register_uninstaller(&dir, &exe);
     // "Start with Windows" may still start a portable copy.
-    if autostart_enabled() && create_logon_task(&target_exe).is_ok() {
+    if autostart_enabled() && create_logon_task(&exe).is_ok() {
         let _ = set_run_value(false);
     }
 
-    let restart = !DriverHealth::check().all_ready() && install_missing_drivers() == Ok(true);
-    let _ = Command::new(&target_exe).spawn();
-
-    show_msg(
-        &format!(
-            "DSX-FOSS v{CURRENT_VERSION} is installed and running.\n\n\
-             Find it in the notification area, on the Desktop, or in the Start menu.{}",
-            if restart { "\n\nRestart Windows to finish installing the drivers." } else { "" }
-        ),
-        silent,
-    );
+    let note = match install_missing_drivers() {
+        Ok(false) => None, // The window that opens now says enough.
+        Ok(true) => Some((
+            "Restart Windows to finish",
+            "DSX-FOSS is installed. Its drivers start working after a restart.".into(),
+        )),
+        Err(e) => Some(("DSX-FOSS is installed, but a driver is missing", e)),
+    };
+    if let Ok(app) = Command::new(&exe).spawn() {
+        unsafe { AllowSetForegroundWindow(app.id()) };
+    }
+    if let Some((heading, text)) = note.filter(|_| !silent) {
+        dialog(heading, &text, None);
+    }
     true
 }
 
@@ -139,7 +145,14 @@ fn copy_program(dir: &Path, exe: &Path) -> io::Result<()> {
 
 /// Removes DSX-FOSS. Expects to be elevated already. Returns whether it's removed.
 pub fn run_uninstaller(silent: bool) -> bool {
-    if !silent && !ask("Uninstall DSX-FOSS and uncloak all controllers?", "Uninstall DSX-FOSS") {
+    if !silent
+        && !dialog(
+            "Uninstall DSX-FOSS?",
+            "This also deletes its settings. The ViGEmBus and HidHide drivers stay installed, because other \
+             apps may use them.",
+            Some("Uninstall"),
+        )
+    {
         return false;
     }
 
@@ -161,7 +174,9 @@ pub fn run_uninstaller(silent: bool) -> bool {
         let _ = fs::remove_dir_all(dir);
     }
 
-    show_msg("DSX-FOSS has been uninstalled and your controller is visible to all apps again.", silent);
+    if !silent {
+        dialog("DSX-FOSS is uninstalled", "Your controller is visible to all apps again.", None);
+    }
 
     // The folder holds this running executable: delete it a moment after we exit, and not from inside it.
     // `raw_arg` keeps cmd.exe's own quoting intact.
