@@ -559,10 +559,7 @@ unsafe fn draw_control(ctrl: HWND, hdc: HDC, rc: &RECT, item_state: u32) {
     };
     // While its job runs, a button only looks disabled, so that it keeps the keyboard focus.
     let (busy, suggested) = UI.with(|ui| match id {
-        IDC_BTN_DRIVERS => {
-            let done = ui.drivers.get().all_ready() || ui.restart_needed.get();
-            (JOB_DRIVERS, !done && !is_remote_play(&shared().status()))
-        }
+        IDC_BTN_DRIVERS => (JOB_DRIVERS, !ui.drivers.get().all_ready() && !ui.restart_needed.get()),
         IDC_BTN_UPDATE => (JOB_UPDATE, shared().update_info().update_available),
         _ => (0, false),
     });
@@ -797,6 +794,7 @@ unsafe fn refresh(hwnd: HWND) {
     };
     set_text(hwnd, IDC_LBL_DRIVERS, drivers);
     set_text(hwnd, IDC_BTN_DRIVERS, button);
+    enable(hwnd, IDC_BTN_DRIVERS, !rp); // It would turn the paused driver back on.
 
     let update = shared.update_info();
     let (version, button) = match (&update.latest_tag, update.update_available) {
