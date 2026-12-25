@@ -1,15 +1,16 @@
-//! Native Win32 control window and notification-area (tray) icon.
+//! The control window and the notification-area (tray) icon.
 //!
 //! The UI thread never polls: the worker posts `WM_APP_REFRESH` when its status changes, and only
 //! labels whose text changed are repainted. Slow jobs (driver install, update check, autostart) run on
-//! short-lived threads and report back with `WM_APP_JOB_DONE`, so the window never freezes. Colors,
-//! fonts, cards and toggle switches come from [`theme`] and follow the system theme live.
+//! short-lived threads and report back with `WM_APP_JOB_DONE`, so the window never freezes. What the window
+//! contains comes from [`controls`], its look from [`theme`]; both follow the system's settings live.
 
-use crate::controller_manager::{Notice, RuntimeStatus, SharedControllerState};
+use crate::controller_manager::{AppConfig, Notice, RuntimeStatus, SharedControllerState};
+use crate::controls::*;
 use crate::driver_setup::{install_missing_drivers, DriverHealth};
-use crate::dualsense::{BatteryStatus, Lightbar, TransportType, TriggerPreset};
+use crate::dualsense::{BatteryStatus, TransportType};
 use crate::installer;
-use crate::theme::{self, Fonts, Palette};
+use crate::theme::{self, Canvas, Fonts, Palette, Style};
 use crate::updater::{check_latest_release_out_of_process, open_url_in_browser, UpdateInfo, CURRENT_VERSION};
 use crate::vigem::{BusState, EmulationTarget};
 use crate::win::wide;
@@ -21,14 +22,11 @@ use std::thread::JoinHandle;
 use std::{mem, ptr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, InvalidateRect, RedrawWindow, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
-    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, TRANSPARENT,
+    BeginPaint, EndPaint, InvalidateRect, RedrawWindow, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDRF_SKIPDEFAULT, NMCUSTOMDRAW,
-    NMHDR, NM_CUSTOMDRAW,
+    CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT, NMCUSTOMDRAW, NM_CUSTOMDRAW,
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -55,179 +53,17 @@ const TIMER_THEME: usize = 3;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_CONTROLPARENT;
-const SS_CENTER: u32 = 0x0001;
-const SS_NOPREFIX: u32 = 0x0080;
-const SS_CENTERIMAGE: u32 = 0x0200;
-const SS_ENDELLIPSIS: u32 = 0x4000;
 
 // Tray menu commands
 const IDM_OPEN_GUI: i32 = 1000;
 const IDM_RECLOAK: i32 = 1001;
 const IDM_DISCONNECT: i32 = 1002;
 const IDM_TOGGLE_REMOTE_PLAY: i32 = 1004;
-const IDM_MODE_BASE: i32 = 1005; // + index into EMULATION
-const IDM_TRIG_BASE: i32 = 1010; // + index into TRIGGERS
 const IDM_AUTOSTART: i32 = 1021;
 const IDM_CHECK_UPDATES: i32 = 1030;
 const IDM_EXIT: i32 = 1099;
-
-// Window controls
-const IDC_COMBO_EMULATION: i32 = 2001;
-const IDC_COMBO_TRIGGERS: i32 = 2002;
-const IDC_COMBO_DEADZONE: i32 = 2003;
-const IDC_TGL_HIDHIDE: i32 = 2004;
-const IDC_TGL_PARSEC: i32 = 2005;
-const IDC_TGL_AUTOSTART: i32 = 2006;
-const IDC_BTN_EVICT: i32 = 2007;
-const IDC_BTN_DRIVERS: i32 = 2008;
-const IDC_BTN_UPDATE: i32 = 2011;
-const IDC_TGL_REMOTE_PLAY: i32 = 2012;
-const IDC_BTN_REMOTE_PLAY: i32 = 2013;
-const IDC_BTN_DISCONNECT: i32 = 2014;
-const IDC_COMBO_RUMBLE: i32 = 2015;
-const IDC_COMBO_LIGHTBAR: i32 = 2016;
-const IDC_COMBO_IDLE: i32 = 2017;
-const IDC_TGL_COMBO_OFF: i32 = 2018;
-const IDC_TGL_LOW_BATTERY: i32 = 2019;
-const IDC_TGL_CLOSE_TO_TRAY: i32 = 2020;
-const IDC_ICON: i32 = 2040;
-const IDC_TITLE: i32 = 2041;
-const IDC_SUBTITLE: i32 = 2042;
-const IDC_LBL_REMOTE_PLAY: i32 = 2043;
-const IDC_LBL_DRIVERS: i32 = 2044;
-const IDC_LBL_VERSION: i32 = 2045;
-
-const EMULATION: [(EmulationTarget, &str); 2] =
-    [(EmulationTarget::Xbox360, "Xbox 360"), (EmulationTarget::DualShock4, "DualShock 4")];
-const TRIGGERS: [(TriggerPreset, &str); 4] = [
-    (TriggerPreset::Off, "Off"),
-    (TriggerPreset::Rigid, "Rigid"),
-    (TriggerPreset::WeaponClick, "Weapon click"),
-    (TriggerPreset::GameCubeClick, "GameCube click"),
-];
-const DEADZONES: [(f32, &str); 6] =
-    [(0.00, "0% (raw)"), (0.03, "3%"), (0.05, "5% (default)"), (0.08, "8%"), (0.12, "12%"), (0.15, "15%")];
-const RUMBLE: [(u8, &str); 5] = [(0, "Off"), (25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
-const LIGHTBAR: [(Lightbar, &str); 8] = [
-    (Lightbar::Blue, "Blue"),
-    (Lightbar::Red, "Red"),
-    (Lightbar::Green, "Green"),
-    (Lightbar::Purple, "Purple"),
-    (Lightbar::Orange, "Orange"),
-    (Lightbar::White, "White"),
-    (Lightbar::Battery, "Battery level"),
-    (Lightbar::Off, "Off"),
-];
-const IDLE: [(u16, &str); 6] = [
-    (0, "Never"),
-    (5, "After 5 minutes"),
-    (10, "After 10 minutes"),
-    (15, "After 15 minutes"),
-    (30, "After 30 minutes"),
-    (60, "After 1 hour"),
-];
-
-// ---------------------------------------------------------------------------------------------
-// Layout (96-DPI client coordinates, scaled to the window's DPI)
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Icon,
-    Title,
-    Subtitle,
-    Section,
-    Label,
-    Combo,
-    Toggle,
-    Button,
-}
-
-struct Ctl {
-    id: i32,
-    kind: Kind,
-    text: &'static str,
-    rect: (i32, i32, i32, i32),
-}
-
-const CLIENT_SIZE: (i32, i32) = (820, 524);
-const ROW: i32 = 40;
-const PAD: i32 = 16;
-const COL_W: i32 = 380;
-const COMBO_W: i32 = 184;
-const BUTTON_W: i32 = 132;
-const CARD_RADIUS: i32 = 8;
-/// `(x, y, rows)` of each card.
-const CARDS: [(i32, i32, i32); 4] = [(20, 104, 5), (20, 344, 3), (420, 104, 5), (420, 344, 4)];
-
-const fn ctl(id: i32, kind: Kind, text: &'static str, x: i32, y: i32, w: i32, h: i32) -> Ctl {
-    Ctl { id, kind, text, rect: (x, y, w, h) }
-}
-const fn section(id: i32, card: usize, text: &'static str) -> Ctl {
-    ctl(id, Kind::Section, text, CARDS[card].0, CARDS[card].1 - 26, COL_W, 22)
-}
-const fn label(id: i32, card: usize, row: i32, control_w: i32, text: &'static str) -> Ctl {
-    let (x, y, _) = CARDS[card];
-    ctl(id, Kind::Label, text, x + PAD, y + row * ROW + 2, COL_W - 2 * PAD - control_w - 8, ROW - 4)
-}
-/// Combo boxes are centered in their row once their real height is known.
-const fn combo(id: i32, card: usize, row: i32) -> Ctl {
-    let (x, y, _) = CARDS[card];
-    ctl(id, Kind::Combo, "", x + COL_W - PAD - COMBO_W, y + row * ROW, COMBO_W, ROW)
-}
-/// A toggle spans its whole row: the label on the left, the switch on the right.
-const fn toggle(id: i32, card: usize, row: i32, text: &'static str) -> Ctl {
-    let (x, y, _) = CARDS[card];
-    ctl(id, Kind::Toggle, text, x + PAD, y + row * ROW + 2, COL_W - 2 * PAD + 3, ROW - 4)
-}
-const fn button(id: i32, card: usize, row: i32, text: &'static str) -> Ctl {
-    let (x, y, _) = CARDS[card];
-    ctl(id, Kind::Button, text, x + COL_W - PAD - BUTTON_W, y + row * ROW + 5, BUTTON_W, 30)
-}
-
-// Creation order is the Tab order. A label created right before its combo box names it for screen
-// readers. Headings and constant labels get IDs from 2050 up.
-const CONTROLS: [Ctl; 35] = [
-    ctl(IDC_ICON, Kind::Icon, "\u{E7FC}", 20, 18, 40, 44),
-    ctl(IDC_TITLE, Kind::Title, "No controller", 70, 14, 560, 30),
-    ctl(IDC_SUBTITLE, Kind::Subtitle, "", 70, 44, 560, 22),
-    ctl(IDC_BTN_DISCONNECT, Kind::Button, "Disconnect", CLIENT_SIZE.0 - 20 - BUTTON_W, 24, BUTTON_W, 32),
-    section(2060, 0, "Controller"),
-    label(2051, 0, 0, COMBO_W, "Emulate as"),
-    combo(IDC_COMBO_EMULATION, 0, 0),
-    label(2052, 0, 1, COMBO_W, "Adaptive triggers"),
-    combo(IDC_COMBO_TRIGGERS, 0, 1),
-    label(2053, 0, 2, COMBO_W, "Stick deadzone"),
-    combo(IDC_COMBO_DEADZONE, 0, 2),
-    label(2054, 0, 3, COMBO_W, "Rumble strength"),
-    combo(IDC_COMBO_RUMBLE, 0, 3),
-    label(2055, 0, 4, COMBO_W, "Lightbar"),
-    combo(IDC_COMBO_LIGHTBAR, 0, 4),
-    section(2061, 1, "Bluetooth"),
-    label(2056, 1, 0, COMBO_W, "Turn off when idle"),
-    combo(IDC_COMBO_IDLE, 1, 0),
-    toggle(IDC_TGL_COMBO_OFF, 1, 1, "Hold PS + Options to turn off"),
-    toggle(IDC_TGL_LOW_BATTERY, 1, 2, "Low battery notification"),
-    section(2062, 2, "General"),
-    toggle(IDC_TGL_HIDHIDE, 2, 0, "Hide controller from other apps"),
-    toggle(IDC_TGL_PARSEC, 2, 1, "Keep Player 1 slot (Parsec co-op)"),
-    toggle(IDC_TGL_REMOTE_PLAY, 2, 2, "Pause for PS Remote Play"),
-    toggle(IDC_TGL_AUTOSTART, 2, 3, "Start with Windows"),
-    toggle(IDC_TGL_CLOSE_TO_TRAY, 2, 4, "Minimize and close to tray"),
-    section(2063, 3, "Tools"),
-    label(2057, 3, 0, BUTTON_W, "Games see two controllers?"),
-    button(IDC_BTN_EVICT, 3, 0, "Fix now"),
-    label(IDC_LBL_REMOTE_PLAY, 3, 1, BUTTON_W, "PS Remote Play mode"),
-    button(IDC_BTN_REMOTE_PLAY, 3, 1, "Turn on"),
-    label(IDC_LBL_DRIVERS, 3, 2, BUTTON_W, "Drivers"),
-    button(IDC_BTN_DRIVERS, 3, 2, "Check"),
-    label(IDC_LBL_VERSION, 3, 3, BUTTON_W, "Version"),
-    button(IDC_BTN_UPDATE, 3, 3, "Check for updates"),
-];
-
-fn kind_of(id: i32) -> Kind {
-    CONTROLS.iter().find(|c| c.id == id).map_or(Kind::Label, |c| c.kind)
-}
+const IDM_EMULATION: i32 = 1100; // + index into EMULATION
+const IDM_TRIGGERS: i32 = 1200; // + index into TRIGGERS
 
 // ---------------------------------------------------------------------------------------------
 // UI-thread state
@@ -246,12 +82,10 @@ enum Job {
 /// UI-thread state. Cells only, borrowed for an instant, so message re-entrancy (MessageBox,
 /// TrackPopupMenu pump messages) can never trip a borrow.
 struct Ui {
-    fonts: Cell<Fonts>,
-    palette: Cell<Palette>,
-    bg_brush: Cell<HBRUSH>,
-    card_brush: Cell<HBRUSH>,
-    dpi: Cell<u32>,
+    style: Cell<Style>,
     connected: Cell<bool>,
+    /// The window procedure of standard labels.
+    static_proc: Cell<isize>,
     icon_small: Cell<HICON>,
     icon_big: Cell<HICON>,
     drivers: Cell<DriverHealth>,
@@ -265,12 +99,9 @@ struct Ui {
 thread_local! {
     static UI: Ui = const {
         Ui {
-            fonts: Cell::new(Fonts::NONE),
-            palette: Cell::new(Palette::LIGHT),
-            bg_brush: Cell::new(ptr::null_mut()),
-            card_brush: Cell::new(ptr::null_mut()),
-            dpi: Cell::new(96),
+            style: Cell::new(Style { pal: Palette::LIGHT, fonts: Fonts::NONE, dpi: 96 }),
             connected: Cell::new(false),
+            static_proc: Cell::new(0),
             icon_small: Cell::new(ptr::null_mut()),
             icon_big: Cell::new(ptr::null_mut()),
             drivers: Cell::new(DriverHealth { vigem: BusState::Missing, hidhide_installed: false }),
@@ -420,32 +251,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            paint(hwnd, hdc);
+            let style = UI.with(|ui| ui.style.get());
+            if let Some(mut canvas) = Canvas::new(hdc, ps.rcPaint, style.pal.behind(false)) {
+                draw_cards(&mut canvas, &style);
+            }
             EndPaint(hwnd, &ps);
             0
         }
-        // Themed controls draw their parent's background behind rounded corners through this.
-        WM_PRINTCLIENT => {
-            paint(hwnd, wparam as HDC);
-            0
-        }
-        WM_CTLCOLORSTATIC => ctl_color_static(wparam as HDC, lparam as HWND),
-        WM_CTLCOLORLISTBOX if UI.with(|ui| ui.palette.get().dark) => {
-            let pal = UI.with(|ui| ui.palette.get());
-            SetTextColor(wparam as HDC, pal.text);
-            SetBkColor(wparam as HDC, pal.card);
-            UI.with(|ui| ui.card_brush.get()) as LRESULT
-        }
         WM_NOTIFY => {
-            let hdr = &*(lparam as *const NMHDR);
-            if hdr.code == NM_CUSTOMDRAW && kind_of(hdr.idFrom as i32) == Kind::Toggle {
-                let cd = &*(lparam as *const NMCUSTOMDRAW);
-                if cd.dwDrawStage == CDDS_PREPAINT {
-                    draw_toggle_row(cd);
-                    return CDRF_SKIPDEFAULT as LRESULT;
-                }
+            let cd = &*(lparam as *const NMCUSTOMDRAW);
+            if cd.hdr.code != NM_CUSTOMDRAW || cd.dwDrawStage != CDDS_PREPAINT {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            draw_control(cd.hdr.hwndFrom, cd.hdc, &cd.rc, cd.uItemState);
+            CDRF_SKIPDEFAULT as LRESULT
         }
         WM_APP_REFRESH => {
             REFRESH_PENDING.store(false, Ordering::Release);
@@ -464,7 +283,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_COMMAND => {
-            on_command(hwnd, (wparam & 0xFFFF) as i32, ((wparam >> 16) & 0xFFFF) as u32);
+            on_command(hwnd, (wparam & 0xFFFF) as i32);
             0
         }
         WM_APP_JOB_DONE => {
@@ -504,7 +323,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 TIMER_THEME => {
                     KillTimer(hwnd, TIMER_THEME);
-                    apply_theme(hwnd, false);
+                    apply_theme(hwnd);
                 }
                 TIMER_TRAY_RETRY if tray_icon(hwnd, NIM_ADD) => {
                     KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -520,7 +339,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             1
         }
         WM_DPICHANGED => {
-            apply_dpi(hwnd, (wparam & 0xFFFF) as u32, false);
+            apply_dpi(hwnd, (wparam & 0xFFFF) as u32);
             let rc = &*(lparam as *const RECT);
             SetWindowPos(
                 hwnd,
@@ -553,11 +372,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             shared().shutdown();
             MAIN_HWND.store(ptr::null_mut(), Ordering::Release);
             tray_icon(hwnd, NIM_DELETE);
-            UI.with(|ui| {
-                ui.fonts.replace(Fonts::NONE).delete();
-                DeleteObject(ui.bg_brush.replace(ptr::null_mut()));
-                DeleteObject(ui.card_brush.replace(ptr::null_mut()));
-            });
             PostQuitMessage(0);
             0
         }
@@ -580,18 +394,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+/// Labels are standard text controls, as screen readers expect, except that they draw like the rest.
+unsafe extern "system" fn label_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let (mut ps, mut rc): (PAINTSTRUCT, RECT) = mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            GetClientRect(hwnd, &mut rc);
+            draw_control(hwnd, hdc, &rc, 0);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        // A text control would draw its new text right away, in its own way.
+        WM_SETTEXT => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => {
+            let class_proc: WNDPROC = mem::transmute(UI.with(|ui| ui.static_proc.get()));
+            CallWindowProcW(class_proc, hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
 unsafe fn on_create(hwnd: HWND) {
     let hinst = GetModuleHandleW(ptr::null());
     for c in &CONTROLS {
         let (class, style) = match c.kind {
-            Kind::Icon => ("STATIC", SS_NOPREFIX | SS_CENTER | SS_CENTERIMAGE),
-            Kind::Title | Kind::Subtitle | Kind::Section => ("STATIC", SS_NOPREFIX | SS_ENDELLIPSIS),
-            Kind::Label => ("STATIC", SS_NOPREFIX | SS_ENDELLIPSIS | SS_CENTERIMAGE),
-            Kind::Combo => ("COMBOBOX", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP),
-            Kind::Toggle => ("BUTTON", BS_AUTOCHECKBOX as u32 | WS_TABSTOP),
-            Kind::Button => ("BUTTON", BS_PUSHBUTTON as u32 | WS_TABSTOP),
+            Kind::Toggle(_) => ("BUTTON", BS_AUTOCHECKBOX as u32 | WS_TABSTOP),
+            Kind::Button | Kind::Choice(_) => ("BUTTON", BS_PUSHBUTTON as u32 | WS_TABSTOP),
+            _ => ("STATIC", 0),
         };
-        CreateWindowExW(
+        let ctrl = CreateWindowExW(
             0,
             wide(class).as_ptr(),
             wide(c.text).as_ptr(),
@@ -605,22 +439,18 @@ unsafe fn on_create(hwnd: HWND) {
             hinst,
             ptr::null(),
         );
-    }
-    let fill = |id: i32, items: &mut dyn Iterator<Item = &str>| {
-        let combo = GetDlgItem(hwnd, id);
-        for item in items {
-            SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM);
+        if class == "STATIC" {
+            let class_proc = SetWindowLongPtrW(ctrl, GWLP_WNDPROC, label_proc as *const () as isize);
+            UI.with(|ui| ui.static_proc.set(class_proc));
         }
-    };
-    fill(IDC_COMBO_EMULATION, &mut EMULATION.iter().map(|o| o.1));
-    fill(IDC_COMBO_TRIGGERS, &mut TRIGGERS.iter().map(|o| o.1));
-    fill(IDC_COMBO_DEADZONE, &mut DEADZONES.iter().map(|o| o.1));
-    fill(IDC_COMBO_RUMBLE, &mut RUMBLE.iter().map(|o| o.1));
-    fill(IDC_COMBO_LIGHTBAR, &mut LIGHTBAR.iter().map(|o| o.1));
-    fill(IDC_COMBO_IDLE, &mut IDLE.iter().map(|o| o.1));
+    }
 
-    apply_theme(hwnd, true);
-    apply_dpi(hwnd, GetDpiForWindow(hwnd), true);
+    apply_theme(hwnd);
+    let dpi = apply_dpi(hwnd, GetDpiForWindow(hwnd));
+    let mut rc = RECT { left: 0, top: 0, right: CLIENT_SIZE.0 * dpi / 96, bottom: CLIENT_SIZE.1 * dpi / 96 };
+    AdjustWindowRectExForDpi(&mut rc, WINDOW_STYLE, 0, WINDOW_EX_STYLE, dpi as u32);
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    SetWindowPos(hwnd, ptr::null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     // The app usually runs elevated; let Explorer and non-elevated instances still reach us (UIPI).
     UI.with(|ui| {
@@ -637,137 +467,65 @@ unsafe fn on_create(hwnd: HWND) {
     refresh(hwnd);
 }
 
-/// Re-reads the system theme; if it changed (or `force`), recolors the window and its controls.
-unsafe fn apply_theme(hwnd: HWND, force: bool) {
-    let pal = Palette::current();
-    if !force && UI.with(|ui| ui.palette.get()) == pal {
-        return;
+/// Follows the system's theme, and repaints the window if that changed.
+unsafe fn apply_theme(hwnd: HWND) {
+    let pal = theme::apply(hwnd);
+    let mut style = UI.with(|ui| ui.style.get());
+    if style.pal != pal {
+        style.pal = pal;
+        UI.with(|ui| ui.style.set(style));
+        repaint(hwnd);
     }
-    UI.with(|ui| {
-        ui.palette.set(pal);
-        DeleteObject(ui.bg_brush.replace(CreateSolidBrush(pal.bg)));
-        DeleteObject(ui.card_brush.replace(CreateSolidBrush(pal.card)));
-    });
-    theme::apply_to_window(hwnd, &pal);
-    for c in CONTROLS.iter().filter(|c| matches!(c.kind, Kind::Combo | Kind::Toggle | Kind::Button)) {
-        theme::apply_to_control(GetDlgItem(hwnd, c.id), c.kind == Kind::Combo, &pal);
-    }
-    RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
-/// Creates fonts for `dpi` and lays the controls out.
-unsafe fn apply_dpi(hwnd: HWND, dpi: u32, resize_window: bool) {
+/// Creates fonts for `dpi`, lays the controls out, and returns the DPI in use.
+unsafe fn apply_dpi(hwnd: HWND, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
-    let scale = |v: i32| v * dpi as i32 / 96;
-    let fonts = Fonts::new(dpi);
-
+    let mut style = UI.with(|ui| ui.style.get());
+    style.fonts.delete();
+    (style.fonts, style.dpi) = (Fonts::new(dpi), dpi as i32);
+    UI.with(|ui| ui.style.set(style));
     for c in &CONTROLS {
-        let h = GetDlgItem(hwnd, c.id);
-        let (x, y, w, ht) = c.rect;
-        let font = match c.kind {
-            Kind::Icon if !fonts.icon.is_null() => fonts.icon,
-            Kind::Title => fonts.title,
-            Kind::Section => fonts.strong,
-            _ => fonts.body,
-        };
-        SendMessageW(h, WM_SETFONT, font as WPARAM, 0);
-        if c.kind == Kind::Combo {
-            // Taller selection field (Windows 11 controls are ~32 px), centered in its row.
-            SendMessageW(h, CB_SETITEMHEIGHT, usize::MAX, scale(22) as LPARAM);
-            MoveWindow(h, scale(x), scale(y), scale(w), scale(300), 0);
-            let mut rc: RECT = mem::zeroed();
-            GetWindowRect(h, &mut rc);
-            let top = scale(y) + (scale(ht) - (rc.bottom - rc.top)) / 2;
-            MoveWindow(h, scale(x), top, scale(w), scale(300), 1);
-        } else {
-            MoveWindow(h, scale(x), scale(y), scale(w), scale(ht), 1);
-        }
+        let [l, t, r, b] = c.rect.map(|v| style.px(v));
+        MoveWindow(GetDlgItem(hwnd, c.id), l, t, r - l, b - t, 0);
     }
-    if fonts.icon.is_null() {
-        SetWindowTextW(GetDlgItem(hwnd, IDC_ICON), wide("").as_ptr());
-    }
-    UI.with(|ui| {
-        ui.fonts.replace(fonts).delete();
-        ui.dpi.set(dpi);
-    });
-
-    if resize_window {
-        let mut rc = RECT { left: 0, top: 0, right: scale(CLIENT_SIZE.0), bottom: scale(CLIENT_SIZE.1) };
-        AdjustWindowRectExForDpi(&mut rc, WINDOW_STYLE, 0, WINDOW_EX_STYLE, dpi);
-        SetWindowPos(
-            hwnd,
-            ptr::null_mut(),
-            0,
-            0,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    InvalidateRect(hwnd, ptr::null(), 1);
+    repaint(hwnd);
+    style.dpi
 }
 
-/// Window background, cards and the dividers between their rows.
-unsafe fn paint(hwnd: HWND, hdc: HDC) {
-    let (pal, dpi) = UI.with(|ui| (ui.palette.get(), ui.dpi.get() as i32));
-    let s = |v: i32| v * dpi / 96;
-    let mut client: RECT = mem::zeroed();
-    GetClientRect(hwnd, &mut client);
-    theme::fill(hdc, &client, pal.bg);
-    for (x, y, rows) in CARDS {
-        let rc = RECT { left: s(x), top: s(y), right: s(x + COL_W), bottom: s(y + rows * ROW) };
-        theme::card(hdc, &rc, s(CARD_RADIUS), &pal);
-        for i in 1..rows {
-            let top = s(y + i * ROW);
-            let line = RECT { left: s(x + PAD), top, right: s(x + COL_W - PAD), bottom: top + s(1).max(1) };
-            theme::fill(hdc, &line, pal.divider);
-        }
-    }
+unsafe fn repaint(hwnd: HWND) {
+    RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
-/// Text color and background for labels: on a card or on the window.
-unsafe fn ctl_color_static(hdc: HDC, ctrl: HWND) -> LRESULT {
-    let (pal, bg, card, connected) =
-        UI.with(|ui| (ui.palette.get(), ui.bg_brush.get(), ui.card_brush.get(), ui.connected.get()));
-    let kind = kind_of(GetDlgCtrlID(ctrl));
-    let on_card = kind == Kind::Label;
-    let color = match kind {
-        Kind::Subtitle => pal.text2,
-        Kind::Icon if !connected => pal.text2,
-        Kind::Icon => pal.accent,
-        _ => pal.text,
+/// Draws a control. `item_state` has the `CDIS_*` flags of a button.
+unsafe fn draw_control(ctrl: HWND, hdc: HDC, rc: &RECT, item_state: u32) {
+    let id = GetDlgCtrlID(ctrl);
+    let Some(control) = CONTROLS.iter().find(|c| c.id == id) else { return };
+    let style = UI.with(|ui| ui.style.get());
+    let Some(mut canvas) = Canvas::new(hdc, *rc, style.pal.behind(control.on_card())) else { return };
+
+    let on = match control.kind {
+        Kind::Icon => UI.with(|ui| ui.connected.get()),
+        Kind::Toggle(_) => SendMessageW(ctrl, BM_GETCHECK, 0, 0) != 0,
+        _ => false,
     };
-    SetTextColor(hdc, color);
-    SetBkColor(hdc, if on_card { pal.card } else { pal.bg });
-    (if on_card { card } else { bg }) as LRESULT
-}
-
-/// Draws a toggle row: its label, and a switch at the right edge.
-unsafe fn draw_toggle_row(cd: &NMCUSTOMDRAW) {
-    let (pal, fonts, dpi) = UI.with(|ui| (ui.palette.get(), ui.fonts.get(), ui.dpi.get()));
-    let ctrl = cd.hdr.hwndFrom;
-    let hdc = cd.hdc;
-    let scale = dpi as f32 / 96.0;
-    let enabled = IsWindowEnabled(ctrl) != 0;
-    let on = SendMessageW(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-    // Focus ring only after keyboard use, like every native control (UISF_HIDEFOCUS = 1).
-    let focus = cd.uItemState & CDIS_FOCUS != 0 && SendMessageW(ctrl, WM_QUERYUISTATE, 0, 0) & 1 == 0;
-
-    theme::fill(hdc, &cd.rc, pal.card);
-    let (sw, sh) = theme::toggle_size(scale);
-    let mut text = [0u16; 128];
-    let n = GetWindowTextW(ctrl, text.as_mut_ptr(), text.len() as i32).max(0);
-    let mut rc = cd.rc;
-    rc.right -= sw + (8.0 * scale) as i32;
-    let old = SelectObject(hdc, fonts.body);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, if enabled { pal.text } else { pal.text2 });
-    DrawTextW(hdc, text.as_ptr(), n, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    SelectObject(hdc, old);
-
-    let y = cd.rc.top + (cd.rc.bottom - cd.rc.top - sh) / 2;
-    let state = theme::SwitchState { on, hot: cd.uItemState & CDIS_HOT != 0, enabled, focus };
-    theme::toggle(hdc, cd.rc.right - sw, y, scale, state, &pal);
+    let suggested = match id {
+        IDC_BTN_DRIVERS => !UI.with(|ui| ui.drivers.get()).all_ready() && !is_remote_play(&shared().status()),
+        IDC_BTN_UPDATE => shared().update_info().update_available,
+        _ => false,
+    };
+    let is = |flag: u32| item_state & flag != 0;
+    let mut text = [0u16; 512];
+    let len = GetWindowTextW(ctrl, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+    let state = State {
+        text: &text[..len],
+        enabled: IsWindowEnabled(ctrl) != 0,
+        // Only after keyboard use, like every native control (UISF_HIDEFOCUS = 1).
+        focus: is(CDIS_FOCUS) && SendMessageW(ctrl, WM_QUERYUISTATE, 0, 0) & 1 == 0,
+        suggested,
+        look: [on, is(CDIS_HOT), is(CDIS_SELECTED)].map(|on| on as u8 as f32),
+    };
+    control.draw(&mut canvas, rc, &state, &style);
 }
 
 /// Adds, updates or removes the notification-area icon. Returns `false` if Explorer refused.
@@ -842,10 +600,6 @@ unsafe fn is_checked(hwnd: HWND, id: i32) -> bool {
     SendMessageW(GetDlgItem(hwnd, id), BM_GETCHECK, 0, 0) != 0
 }
 
-unsafe fn set_checked(hwnd: HWND, id: i32, on: bool) {
-    SendMessageW(GetDlgItem(hwnd, id), BM_SETCHECK, on as usize, 0);
-}
-
 unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
     let h = GetDlgItem(hwnd, id);
     if (IsWindowEnabled(h) != 0) != on {
@@ -853,32 +607,22 @@ unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
     }
 }
 
-/// Index of the option nearest to `value` (settings files may hold values between the presets).
-fn nearest<T: Copy>(options: &[(T, &str)], value: f32, as_f32: impl Fn(T) -> f32) -> usize {
-    (0..options.len())
-        .min_by(|&a, &b| (as_f32(options[a].0) - value).abs().total_cmp(&(as_f32(options[b].0) - value).abs()))
-        .unwrap_or(0)
-}
-
 /// Copies the settings into the controls.
 unsafe fn sync_controls(hwnd: HWND) {
-    let cfg = shared().config();
-    let select = |id: i32, index: usize| {
-        SendMessageW(GetDlgItem(hwnd, id), CB_SETCURSEL, index, 0);
-    };
-    select(IDC_COMBO_EMULATION, EMULATION.iter().position(|o| o.0 == cfg.emulation_target).unwrap_or(0));
-    select(IDC_COMBO_TRIGGERS, TRIGGERS.iter().position(|o| o.0 == cfg.trigger_preset).unwrap_or(0));
-    select(IDC_COMBO_DEADZONE, nearest(&DEADZONES, cfg.deadzone, |v| v));
-    select(IDC_COMBO_RUMBLE, nearest(&RUMBLE, cfg.rumble_percent as f32, |v| v as f32));
-    select(IDC_COMBO_LIGHTBAR, LIGHTBAR.iter().position(|o| o.0 == cfg.lightbar).unwrap_or(0));
-    select(IDC_COMBO_IDLE, nearest(&IDLE, cfg.idle_off_minutes as f32, |v| v as f32));
-    set_checked(hwnd, IDC_TGL_COMBO_OFF, cfg.ps_options_off);
-    set_checked(hwnd, IDC_TGL_LOW_BATTERY, cfg.low_battery_alert);
-    set_checked(hwnd, IDC_TGL_HIDHIDE, cfg.auto_cloak_hidhide);
-    set_checked(hwnd, IDC_TGL_PARSEC, cfg.pin_host_slot_for_parsec);
-    set_checked(hwnd, IDC_TGL_REMOTE_PLAY, cfg.auto_pause_for_remote_play);
-    set_checked(hwnd, IDC_TGL_AUTOSTART, UI.with(|ui| ui.autostart.get()));
-    set_checked(hwnd, IDC_TGL_CLOSE_TO_TRAY, cfg.close_to_tray);
+    let mut cfg = shared().config();
+    for c in &CONTROLS {
+        match c.kind {
+            Kind::Choice(presets) => {
+                let preset = selected(presets, &cfg).map_or("Custom", |i| presets[i].0);
+                set_text(hwnd, c.id, &format!("{}\t{preset}", c.text));
+            }
+            Kind::Toggle(field) => {
+                let on = field.map_or_else(|| UI.with(|ui| ui.autostart.get()), |field| *field(&mut cfg));
+                SendMessageW(GetDlgItem(hwnd, c.id), BM_SETCHECK, on as usize, 0);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Title and one-line summary for the header and the tray icon's tooltip.
@@ -946,7 +690,7 @@ unsafe fn refresh(hwnd: HWND) {
     set_text(hwnd, IDC_SUBTITLE, &subtitle);
     let connected = matches!(st, RuntimeStatus::Connected(_));
     if UI.with(|ui| ui.connected.replace(connected)) != connected {
-        InvalidateRect(GetDlgItem(hwnd, IDC_ICON), ptr::null(), 1);
+        InvalidateRect(GetDlgItem(hwnd, IDC_STATUS_ICON), ptr::null(), 0);
     }
     enable(hwnd, IDC_BTN_DISCONNECT, is_bluetooth(&st));
 
@@ -962,7 +706,7 @@ unsafe fn refresh(hwnd: HWND) {
             ("Installing drivers...", "Installing...")
         }
     } else if rp {
-        ("Drivers paused for Remote Play", "Check")
+        ("Paused for Remote Play", "Check")
     } else {
         match (drv.vigem, drv.hidhide_installed) {
             (BusState::Ready, true) => ("Drivers installed", "Check"),
@@ -986,7 +730,7 @@ unsafe fn refresh(hwnd: HWND) {
     enable(hwnd, IDC_BTN_UPDATE, jobs & JOB_UPDATE == 0);
 }
 
-unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
+unsafe fn on_command(hwnd: HWND, id: i32) {
     let shared = shared();
     match id {
         IDM_OPEN_GUI => show_window(hwnd),
@@ -1016,32 +760,6 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
         IDM_EXIT => {
             DestroyWindow(hwnd);
         }
-        IDC_COMBO_EMULATION | IDC_COMBO_TRIGGERS | IDC_COMBO_DEADZONE | IDC_COMBO_RUMBLE | IDC_COMBO_LIGHTBAR
-        | IDC_COMBO_IDLE
-            if code == CBN_SELCHANGE =>
-        {
-            let Ok(i) = usize::try_from(SendMessageW(GetDlgItem(hwnd, id), CB_GETCURSEL, 0, 0)) else { return };
-            shared.update_config(|c| match id {
-                IDC_COMBO_EMULATION => c.emulation_target = EMULATION.get(i).map_or(c.emulation_target, |o| o.0),
-                IDC_COMBO_TRIGGERS => c.trigger_preset = TRIGGERS.get(i).map_or(c.trigger_preset, |o| o.0),
-                IDC_COMBO_DEADZONE => c.deadzone = DEADZONES.get(i).map_or(c.deadzone, |o| o.0),
-                IDC_COMBO_RUMBLE => c.rumble_percent = RUMBLE.get(i).map_or(c.rumble_percent, |o| o.0),
-                IDC_COMBO_LIGHTBAR => c.lightbar = LIGHTBAR.get(i).map_or(c.lightbar, |o| o.0),
-                _ => c.idle_off_minutes = IDLE.get(i).map_or(c.idle_off_minutes, |o| o.0),
-            });
-        }
-        IDC_TGL_HIDHIDE | IDC_TGL_PARSEC | IDC_TGL_REMOTE_PLAY | IDC_TGL_COMBO_OFF | IDC_TGL_LOW_BATTERY
-        | IDC_TGL_CLOSE_TO_TRAY => {
-            let on = is_checked(hwnd, id);
-            shared.update_config(|c| match id {
-                IDC_TGL_HIDHIDE => c.auto_cloak_hidhide = on,
-                IDC_TGL_PARSEC => c.pin_host_slot_for_parsec = on,
-                IDC_TGL_REMOTE_PLAY => c.auto_pause_for_remote_play = on,
-                IDC_TGL_COMBO_OFF => c.ps_options_off = on,
-                IDC_TGL_LOW_BATTERY => c.low_battery_alert = on,
-                _ => c.close_to_tray = on,
-            });
-        }
         IDC_TGL_AUTOSTART | IDM_AUTOSTART => {
             let enable = if id == IDM_AUTOSTART { !UI.with(|ui| ui.autostart.get()) } else { is_checked(hwnd, id) };
             if !start_job(hwnd, JOB_AUTOSTART, move || Job::Autostart(installer::set_autostart(enable))) {
@@ -1054,18 +772,50 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
             shared.request_reconnect(false);
             refresh(hwnd);
         }
-        _ if (IDM_MODE_BASE..IDM_MODE_BASE + EMULATION.len() as i32).contains(&id) => {
-            let target = EMULATION[(id - IDM_MODE_BASE) as usize].0;
-            shared.update_config(|c| c.emulation_target = target);
-            sync_controls(hwnd);
-        }
-        _ if (IDM_TRIG_BASE..IDM_TRIG_BASE + TRIGGERS.len() as i32).contains(&id) => {
-            let preset = TRIGGERS[(id - IDM_TRIG_BASE) as usize].0;
-            shared.update_config(|c| c.trigger_preset = preset);
-            sync_controls(hwnd);
-        }
-        _ => {}
+        IDM_EMULATION..IDM_TRIGGERS => choose(hwnd, EMULATION, id - IDM_EMULATION),
+        IDM_TRIGGERS..1300 => choose(hwnd, TRIGGERS, id - IDM_TRIGGERS),
+        _ => match CONTROLS.iter().find(|c| c.id == id).map(|c| &c.kind) {
+            Some(Kind::Toggle(Some(field))) => {
+                let on = is_checked(hwnd, id);
+                shared.update_config(|c| *field(c) = on);
+            }
+            Some(Kind::Choice(presets)) => open_choices(hwnd, id, presets),
+            _ => {}
+        },
     }
+}
+
+unsafe fn choose(hwnd: HWND, presets: &[Preset], index: i32) {
+    if let Some((_, apply)) = usize::try_from(index).ok().and_then(|i| presets.get(i)) {
+        shared().update_config(apply);
+        sync_controls(hwnd);
+    }
+}
+
+/// Opens a setting's list of presets below its button.
+unsafe fn open_choices(hwnd: HWND, id: i32, presets: &[Preset]) {
+    let menu = preset_menu(presets, &shared().config(), 1);
+    let mut rc: RECT = mem::zeroed();
+    GetWindowRect(GetDlgItem(hwnd, id), &mut rc);
+    let style = UI.with(|ui| ui.style.get());
+    let [left, top, right, bottom] = choice_button([rc.left, rc.top, rc.right, rc.bottom], &style);
+    let keep_free = TPMPARAMS {
+        cbSize: mem::size_of::<TPMPARAMS>() as u32,
+        rcExclude: RECT { left, top, right, bottom },
+    };
+    let picked = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_VERTICAL, left, bottom, hwnd, &keep_free);
+    DestroyMenu(menu);
+    choose(hwnd, presets, picked - 1);
+}
+
+/// A menu of presets with IDs from `first_id` up, the one in use marked.
+unsafe fn preset_menu(presets: &[Preset], cfg: &AppConfig, first_id: i32) -> HMENU {
+    let (menu, current) = (CreatePopupMenu(), selected(presets, cfg));
+    for (i, (name, _)) in presets.iter().enumerate() {
+        let mark = if current == Some(i) { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(menu, MF_STRING | mark, first_id as usize + i, wide(name).as_ptr());
+    }
+    menu
 }
 
 /// Runs `work` on a background thread; its result comes back as `WM_APP_JOB_DONE`.
@@ -1157,13 +907,6 @@ unsafe fn show_menu(hwnd: HWND) {
     };
     let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
     let grayed = |off: bool| if off { MF_GRAYED } else { 0 };
-    let submenu = |options: &mut dyn Iterator<Item = (bool, &str)>, base: i32| {
-        let sub = CreatePopupMenu();
-        for (i, (on, label)) in options.enumerate() {
-            add(sub, check(on), (base + i as i32) as usize, label);
-        }
-        sub
-    };
 
     let (title, mut status) = status_text(&st);
     if matches!(st, RuntimeStatus::Connected(_)) {
@@ -1174,13 +917,11 @@ unsafe fn show_menu(hwnd: HWND) {
     add(menu, MF_STRING, IDM_OPEN_GUI as usize, "Open DSX-FOSS");
     SetMenuDefaultItem(menu, IDM_OPEN_GUI as u32, 0);
     add(menu, MF_STRING | grayed(!is_bluetooth(&st)), IDM_DISCONNECT as usize, "Disconnect controller");
-    add(menu, MF_STRING, IDM_RECLOAK as usize, "Hide controller again (evict Steam)");
+    add(menu, MF_STRING, IDM_RECLOAK as usize, "Fix: games see two controllers");
     add(menu, check(is_remote_play(&st)), IDM_TOGGLE_REMOTE_PLAY as usize, "PS Remote Play mode");
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    let emulation = submenu(&mut EMULATION.iter().map(|(t, l)| (cfg.emulation_target == *t, *l)), IDM_MODE_BASE);
-    add(menu, MF_POPUP, emulation as usize, "Emulate as");
-    let triggers = submenu(&mut TRIGGERS.iter().map(|(p, l)| (cfg.trigger_preset == *p, *l)), IDM_TRIG_BASE);
-    add(menu, MF_POPUP, triggers as usize, "Adaptive triggers");
+    add(menu, MF_POPUP, preset_menu(EMULATION, &cfg, IDM_EMULATION) as usize, "Emulate as");
+    add(menu, MF_POPUP, preset_menu(TRIGGERS, &cfg, IDM_TRIGGERS) as usize, "Adaptive triggers");
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     add(menu, check(autostart) | grayed(jobs & JOB_AUTOSTART != 0), IDM_AUTOSTART as usize, "Start with Windows");
     add(menu, MF_STRING, IDM_CHECK_UPDATES as usize, "Check for updates");

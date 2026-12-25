@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod controller_manager;
+mod controls;
 mod crc32;
 mod driver_setup;
 mod dualsense;

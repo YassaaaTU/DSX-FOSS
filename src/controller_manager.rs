@@ -100,7 +100,7 @@ impl AppConfig {
             .sanitized()
     }
 
-    fn sanitized(mut self) -> Self {
+    pub fn sanitized(mut self) -> Self {
         self.deadzone = if self.deadzone.is_finite() { self.deadzone.clamp(0.0, 0.5) } else { 0.05 };
         self.rumble_percent = self.rumble_percent.min(100);
         self.idle_off_minutes = self.idle_off_minutes.min(24 * 60);
