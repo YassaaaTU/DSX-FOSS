@@ -8,7 +8,9 @@ use crate::win::{data_dir, from_wide, is_elevated, reg_read_user, run_hidden, ru
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{env, fs, io, mem, ptr};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::{env, fs, io, mem, ptr, thread};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
@@ -17,9 +19,10 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE};
 use windows_sys::Win32::UI::Controls::{
     TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON,
-    TDF_ALLOW_DIALOG_CANCELLATION,
+    TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_SHOW_MARQUEE_PROGRESS_BAR, TDM_CLICK_BUTTON,
+    TDM_ENABLE_BUTTON, TDM_SET_PROGRESS_BAR_MARQUEE, TDN_CREATED, TDN_TIMER,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SendMessageW, IDCLOSE};
 
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DSX-FOSS";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -42,11 +45,19 @@ fn install_dir() -> PathBuf {
     env::var_os("ProgramFiles").map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from).join(APP_NAME)
 }
 
-/// Shows a native dialog. With an `action` it's a question: `true` if that button was pressed, not Cancel.
-fn dialog(heading: &str, text: &str, action: Option<&str>) -> bool {
+enum Kind<'a> {
+    Message,
+    /// Asks to press this button or Cancel.
+    Question(&'a str),
+    /// Shows a progress bar until the flag is set.
+    Progress(&'a AtomicBool),
+}
+
+/// Shows a native dialog. Returns whether a question was answered with its button.
+fn dialog(heading: &str, text: &str, kind: Kind) -> bool {
     const ACTION: i32 = 100;
     let (title, heading, text) = (wide("DSX-FOSS Setup"), wide(heading), wide(text));
-    let label = wide(action.unwrap_or_default());
+    let label = wide(if let Kind::Question(label) = kind { label } else { "" });
     let button = TASKDIALOG_BUTTON { nButtonID: ACTION, pszButtonText: label.as_ptr() };
     let mut pressed = 0;
     unsafe {
@@ -58,12 +69,36 @@ fn dialog(heading: &str, text: &str, action: Option<&str>) -> bool {
         config.pszWindowTitle = title.as_ptr();
         config.pszMainInstruction = heading.as_ptr();
         config.pszContent = text.as_ptr();
-        config.dwCommonButtons = if action.is_some() { TDCBF_CANCEL_BUTTON } else { TDCBF_CLOSE_BUTTON };
-        config.cButtons = action.is_some().into();
-        config.pButtons = &button;
+        config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+        match kind {
+            Kind::Message => {}
+            Kind::Question(_) => {
+                config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+                config.cButtons = 1;
+                config.pButtons = &button;
+            }
+            Kind::Progress(done) => {
+                config.dwFlags = TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER;
+                config.pfCallback = Some(progress_proc);
+                config.lpCallbackData = ptr::from_ref(done) as isize;
+            }
+        }
         TaskDialogIndirect(&config, &mut pressed, ptr::null_mut(), ptr::null_mut());
     }
     pressed == ACTION
+}
+
+/// Starts the bar of a progress dialog, and presses its (until then disabled) Close button when `done` is set.
+unsafe extern "system" fn progress_proc(hwnd: HWND, msg: i32, _: WPARAM, _: LPARAM, done: isize) -> i32 {
+    let send = |msg: i32, wparam: usize, lparam: isize| unsafe { SendMessageW(hwnd, msg as u32, wparam, lparam) };
+    if msg == TDN_CREATED {
+        send(TDM_SET_PROGRESS_BAR_MARQUEE, 1, 0);
+        send(TDM_ENABLE_BUTTON, IDCLOSE as usize, 0);
+    } else if msg == TDN_TIMER && unsafe { &*(done as *const AtomicBool) }.load(Relaxed) {
+        send(TDM_ENABLE_BUTTON, IDCLOSE as usize, 1);
+        send(TDM_CLICK_BUTTON, IDCLOSE as usize, 0);
+    }
+    S_OK
 }
 
 /// Asks a running DSX-FOSS to quit cleanly (so it uncloaks the controller and unplugs its virtual
@@ -81,37 +116,51 @@ pub fn stop_running_instance() {
 /// Installs DSX-FOSS, or updates it. Expects to be elevated already. Returns whether it's installed.
 pub fn run_installer(silent: bool) -> bool {
     let dir = install_dir();
-    let exe = dir.join("dsx-foss.exe");
-    if !silent
-        && !dialog(
-            &format!("Install DSX-FOSS {CURRENT_VERSION}?"),
-            &format!(
-                "Setup copies it to {}, adds shortcuts, and installs the ViGEmBus and HidHide drivers by \
-                 Nefarius if they're missing.",
-                dir.display()
-            ),
-            Some("Install"),
-        )
-    {
+    if silent {
+        return install(&dir).is_ok();
+    }
+    let question = format!("Install DSX-FOSS {CURRENT_VERSION}?");
+    let text = format!(
+        "Setup copies it to {}, adds shortcuts, and installs the ViGEmBus and HidHide drivers by Nefarius if \
+         they're missing.",
+        dir.display()
+    );
+    if !dialog(&question, &text, Kind::Question("Install")) {
         return false;
     }
 
-    stop_running_instance();
-    if let Err(e) = copy_program(&dir, &exe) {
-        if !silent {
-            dialog("DSX-FOSS couldn't be installed", &format!("{}: {e}", exe.display()), None);
-        }
-        return false;
+    let done = AtomicBool::new(false);
+    let result = thread::scope(|s| {
+        let work = s.spawn(|| {
+            let result = install(&dir);
+            done.store(true, Relaxed);
+            result
+        });
+        dialog("Installing DSX-FOSS...", "Downloading the drivers can take a minute.", Kind::Progress(&done));
+        work.join().unwrap()
+    });
+    match &result {
+        Ok(None) => {} // The window that opens now says enough.
+        Ok(Some((heading, text))) => _ = dialog(heading, text, Kind::Message),
+        Err(e) => _ = dialog("DSX-FOSS couldn't be installed", e, Kind::Message),
     }
+    result.is_ok()
+}
+
+/// Installs or updates everything and starts DSX-FOSS. Returns a note (heading, text) if something is left to do.
+fn install(dir: &Path) -> Result<Option<(&'static str, String)>, String> {
+    let exe = dir.join("dsx-foss.exe");
+    stop_running_instance();
+    copy_program(dir, &exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     create_shortcuts(&exe);
-    register_uninstaller(&dir, &exe);
+    register_uninstaller(dir, &exe);
     // "Start with Windows" may still start a portable copy.
     if autostart_enabled() && create_logon_task(&exe).is_ok() {
         let _ = set_run_value(false);
     }
 
     let note = match install_missing_drivers() {
-        Ok(false) => None, // The window that opens now says enough.
+        Ok(false) => None,
         Ok(true) => Some((
             "Restart Windows to finish",
             "DSX-FOSS is installed. Its drivers start working after a restart.".into(),
@@ -121,10 +170,7 @@ pub fn run_installer(silent: bool) -> bool {
     if let Ok(app) = Command::new(&exe).spawn() {
         unsafe { AllowSetForegroundWindow(app.id()) };
     }
-    if let Some((heading, text)) = note.filter(|_| !silent) {
-        dialog(heading, &text, None);
-    }
-    true
+    Ok(note)
 }
 
 /// Copies this program to `exe`. If that fails, an installed version stays.
@@ -150,7 +196,7 @@ pub fn run_uninstaller(silent: bool) -> bool {
             "Uninstall DSX-FOSS?",
             "This also deletes its settings. The ViGEmBus and HidHide drivers stay installed, because other \
              apps may use them.",
-            Some("Uninstall"),
+            Kind::Question("Uninstall"),
         )
     {
         return false;
@@ -175,7 +221,7 @@ pub fn run_uninstaller(silent: bool) -> bool {
     }
 
     if !silent {
-        dialog("DSX-FOSS is uninstalled", "Your controller is visible to all apps again.", None);
+        dialog("DSX-FOSS is uninstalled", "Your controller is visible to all apps again.", Kind::Message);
     }
 
     // The folder holds this running executable: delete it a moment after we exit, and not from inside it.
