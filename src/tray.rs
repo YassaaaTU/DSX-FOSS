@@ -542,13 +542,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
-        // Windows sign-out / restart / shutdown: synchronously restore paused drivers & HidHide.
-        WM_QUERYENDSESSION => 1,
-        WM_ENDSESSION => {
-            if wparam != 0 {
-                stop_worker();
-                tray_icon(hwnd, NIM_DELETE);
-            }
+        // Sign-out, restart, shutdown, or an installer closing apps. Windows may end the process as soon
+        // as this returns, so restore the drivers and HidHide first.
+        WM_ENDSESSION if wparam != 0 => {
+            stop_worker();
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
