@@ -133,7 +133,7 @@ fn run_verified_installer(installer: &Path) -> Result<bool, String> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; $p = {path}; $s = Get-AuthenticodeSignature -LiteralPath $p; \
          if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Nefarius|glinger') {{ exit 87 }}; \
-         $r = Start-Process -FilePath $p -ArgumentList '/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
+         $r = Start-Process -FilePath $p -ArgumentList '/exenoui','/quiet','/norestart' -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
         path = ps_quote(&installer.to_string_lossy())
     );
     let name = installer.file_name().unwrap_or_default().to_string_lossy();
