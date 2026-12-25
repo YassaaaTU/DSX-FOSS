@@ -86,7 +86,7 @@ fn enable_vigembus() -> Result<(), String> {
     if BusState::check() == BusState::Ready {
         Ok(())
     } else {
-        Err("Could not enable ViGEmBus. Was the UAC prompt declined?".into())
+        Err("Couldn't enable ViGEmBus. Was the administrator prompt declined?".into())
     }
 }
 
@@ -106,13 +106,14 @@ fn find_offline_installer(dir: &Path, prefix: &str) -> Option<PathBuf> {
 fn download(url: &str, dir: &Path) -> Result<PathBuf, String> {
     let name = url.rsplit('/').next().unwrap_or("driver-setup.exe");
     let dest = dir.join(name);
-    let offline_hint = || format!("Could not download {name} (offline? place the installer in '{}')", dir.display());
-    let bytes = http_get(url, 64 << 20).map_err(|e| format!("{}: {e}", offline_hint()))?;
+    let bytes = http_get(url, 64 << 20).map_err(|e| {
+        format!("Couldn't download {name}: {e}.\n\nWithout internet, put it in {} and try again.", dir.display())
+    })?;
     let _ = fs::create_dir_all(dir);
     let part = dest.with_extension("part");
     fs::write(&part, bytes)
         .and_then(|_| fs::rename(&part, &dest))
-        .map_err(|e| format!("Failed to save {}: {e}", dest.display()))?;
+        .map_err(|e| format!("Couldn't save {}: {e}", dest.display()))?;
     Ok(dest)
 }
 
@@ -126,23 +127,21 @@ pub fn ps_quote(s: &str) -> String {
 fn run_verified_installer(installer: &Path) -> Result<bool, String> {
     // Only `Valid` counts. A self-made certificate with Nefarius' name on it gives `UnknownError`.
     let script = format!(
-        "$p = {path}; $s = Get-AuthenticodeSignature -LiteralPath $p; \
+        "$ErrorActionPreference = 'Stop'; $p = {path}; $s = Get-AuthenticodeSignature -LiteralPath $p; \
          if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Nefarius|glinger') {{ exit 87 }}; \
          $r = Start-Process -FilePath $p -ArgumentList '/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
         path = ps_quote(&installer.to_string_lossy())
     );
+    let name = installer.file_name().unwrap_or_default().to_string_lossy();
     match run_powershell(&script) {
         Some(0) => Ok(false),
         Some(3010 | 1641) => Ok(true),
         Some(87) => Err(format!(
-            "Refused to run '{}': it is not validly signed by Nefarius. Delete it and try again.",
-            installer.display()
+            "{name} wasn't started, because it has no valid signature from Nefarius. Delete it from the drivers \
+             folder and try again."
         )),
-        code => Err(format!(
-            "Installer '{}' did not complete (exit code {}). Was the UAC prompt declined?",
-            installer.display(),
-            code.map_or("unknown".into(), |c| c.to_string())
-        )),
+        Some(1) | None => Err(format!("{name} couldn't be started. Was the administrator prompt declined?")),
+        Some(code) => Err(format!("{name} failed with exit code {code}.")),
     }
 }
 
