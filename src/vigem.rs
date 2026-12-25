@@ -32,7 +32,6 @@ pub const GUID_DEVINTERFACE_BUSENUM_VIGEM: GUID = GUID {
 pub const IOCTL_VIGEM_PLUGIN_TARGET: u32 = 0x2AA004;
 pub const IOCTL_VIGEM_UNPLUG_TARGET: u32 = 0x2AA008;
 pub const IOCTL_VIGEM_CHECK_VERSION: u32 = 0x2AA00C;
-pub const IOCTL_VIGEM_WAIT_DEVICE_READY: u32 = 0x2AA010;
 
 pub const IOCTL_XUSB_REQUEST_NOTIFICATION: u32 = 0x2AE804;
 pub const IOCTL_XUSB_SUBMIT_REPORT: u32 = 0x2AA808;
@@ -441,12 +440,6 @@ struct VigemUnplugTarget {
 }
 
 #[repr(C)]
-struct VigemWaitDeviceReady {
-    size: u32,
-    serial_no: u32,
-}
-
-#[repr(C)]
 struct XUsbSubmitReport {
     size: u32,
     serial_no: u32,
@@ -571,7 +564,7 @@ impl VirtualController {
         )
         .map_err(|e| format!("Version check failed (error {e})"))?;
 
-        // 2. Plug in target on the lowest available serial slot (1..65535)
+        // 2. Plug in target on the lowest free serial number
         let (t_code, vid, pid) = match target_type {
             EmulationTarget::Xbox360 => (TARGET_TYPE_XBOX360_WIRED, 0x045E, 0x028E),
             EmulationTarget::DualShock4 => (TARGET_TYPE_DUALSHOCK4_WIRED, 0x054C, 0x05C4),
@@ -606,18 +599,18 @@ impl VirtualController {
         }
         vc.serial_no = plugged_serial;
 
-        // 3. Wait until virtual device is ready to accept reports
-        let mut wait = VigemWaitDeviceReady {
-            size: mem::size_of::<VigemWaitDeviceReady>() as u32,
-            serial_no: plugged_serial,
-        };
-        let _ = vc.sync_ioctl(
-            IOCTL_VIGEM_WAIT_DEVICE_READY,
-            &mut wait as *mut _ as *mut c_void,
-            wait.size,
-            ptr::null_mut(),
-            0,
-        );
+        // 3. Wait up to a second until Windows uses the new device. ViGEmBus has a request for that, but if
+        // DSX-FOSS died during it, Windows would crash: the driver frees memory that its thread still uses.
+        for _ in 0..100 {
+            let ready = match target_type {
+                EmulationTarget::Xbox360 => vc.get_xinput_user_index().is_some(),
+                EmulationTarget::DualShock4 => vc.update_from_dualsense(&DualSenseState::default(), 0.0).is_ok(),
+            };
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // 4. Arm asynchronous force-feedback notification request
         vc.arm_notification();
