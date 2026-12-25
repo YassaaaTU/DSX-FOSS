@@ -105,14 +105,13 @@ pub fn run_installer(silent: bool) {
         if current_exe != target_exe {
             // A running copy can be renamed but not overwritten.
             let old_exe = target_dir.join("dsx-foss.old.exe");
-            let _ = fs::remove_file(&old_exe);
-            if target_exe.exists() {
-                let _ = fs::rename(&target_exe, &old_exe);
-            }
+            let _ = fs::rename(&target_exe, &old_exe);
             if let Err(e) = fs::copy(&current_exe, &target_exe) {
+                let _ = fs::rename(&old_exe, &target_exe);
                 show_msg(&format!("Failed to copy DSX-FOSS to {}: {e}", target_exe.display()), silent);
                 return;
             }
+            let _ = fs::remove_file(&old_exe);
         }
     }
 
@@ -155,17 +154,18 @@ pub fn run_uninstaller(silent: bool) {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The folder holds this running executable: delete it a moment after we exit. `raw_arg` keeps
-    // cmd.exe's own quoting intact.
+    show_msg("DSX-FOSS has been uninstalled and your controller is visible to all apps again.", silent);
+
+    // The folder holds this running executable: delete it a moment after we exit, and not from inside it.
+    // `raw_arg` keeps cmd.exe's own quoting intact.
     let dir = install_dir();
     if dir.join("dsx-foss.exe").exists() {
         let _ = Command::new(system32("cmd.exe"))
             .raw_arg(format!("/D /C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
+            .current_dir(system32(""))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
-
-    show_msg("DSX-FOSS has been uninstalled and your controller is visible to all apps again.", silent);
 }
 
 fn create_shortcuts(target_exe: &Path) {
