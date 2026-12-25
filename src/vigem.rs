@@ -4,7 +4,7 @@
 
 use crate::dualsense::DualSenseState;
 use crate::pnp::DevInfoSet;
-use crate::win::{from_wide, wide, Event, Handle};
+use crate::win::{from_wide, Event, Handle, SHARED};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -15,14 +15,8 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DISABLE_UI_NOT_OK, CM_PROB_DISABLED, CONFIGFLAG_DISABLED, CR_SUCCESS, DIGCF_ALLCLASSES,
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DN_STARTED, SPDRP_CONFIGFLAGS, SPDRP_SERVICE,
 };
-use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ,
-    GENERIC_WRITE,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
-};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 /// If arming the force-feedback request fails, wait this long before trying again.
@@ -525,19 +519,8 @@ unsafe impl Send for VirtualController {}
 impl VirtualController {
     /// Discovers the ViGEmBus device interface (`GUID_DEVINTERFACE_BUSENUM_VIGEM`) and connects.
     pub fn connect_and_plug(target_type: EmulationTarget) -> Result<Self, String> {
-        let bus_path = Self::find_vigem_bus_path()?;
-        let bus = Handle::new(unsafe {
-            CreateFileW(
-                wide(&bus_path).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            )
-        })
-        .ok_or_else(|| format!("Failed to open ViGEmBus device handle (error {})", unsafe { GetLastError() }))?;
+        let bus = Handle::open_device(&Self::find_vigem_bus_path()?, SHARED, FILE_FLAG_OVERLAPPED)
+            .map_err(|e| format!("Failed to open ViGEmBus device handle (error {e})"))?;
 
         let (Some(io_event), Some(notify_event)) = (Event::new(false), Event::new(true)) else {
             return Err("Failed to create ViGEmBus I/O events".into());

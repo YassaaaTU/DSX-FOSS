@@ -44,7 +44,7 @@ pub fn run_watchdog_wait(parent_pid: u32) {
 
     // A clean exit already released HidHide (and restored its previous state); don't override that.
     if !clean_exit {
-        let _ = HidHideClient::clear_session_blacklist();
+        HidHideClient::clear_session_blacklist();
         let _ = HidHideClient::set_active(false);
         // Drivers paused for PS Remote Play have to stay off until it closes.
         while remote_play::is_remote_play_running() {

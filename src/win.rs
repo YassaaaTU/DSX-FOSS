@@ -1,16 +1,21 @@
-//! Small shared Win32 helpers: UTF-16 strings, RAII kernel handles, events, and hidden child processes.
+//! Small shared Win32 helpers: UTF-16 strings, RAII kernel handles, device I/O, events, and hidden child
+//! processes.
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{mem, ptr};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 /// NUL-terminated UTF-16 copy of `s` for `*W` APIs.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -30,6 +35,9 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Share mode that lets other apps open the device too.
+pub const SHARED: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
 /// Owned kernel handle, closed on drop.
 pub struct Handle(HANDLE);
 
@@ -41,6 +49,43 @@ impl Handle {
     /// Takes ownership of `h`, or `None` for the null / `INVALID_HANDLE_VALUE` failure sentinels.
     pub fn new(h: HANDLE) -> Option<Self> {
         (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(Self(h))
+    }
+
+    /// Opens a device for reading and writing. Fails with a Win32 error code.
+    pub fn open_device(path: &str, share_mode: u32, flags: u32) -> Result<Self, u32> {
+        let path = wide(path);
+        let h = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                share_mode,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                ptr::null_mut(),
+            )
+        };
+        Self::new(h).ok_or_else(|| unsafe { GetLastError() })
+    }
+
+    /// Synchronous `DeviceIoControl`; pass `&()` / `&mut ()` for no input / output. Returns the size the
+    /// driver reports, or a Win32 error code.
+    ///
+    /// # Safety
+    /// The handle must not be overlapped, and any bytes that the driver writes must be a valid `O`.
+    pub unsafe fn ioctl<I: ?Sized, O: ?Sized>(&self, code: u32, input: &I, output: &mut O) -> Result<u32, u32> {
+        let mut returned = 0;
+        let ok = DeviceIoControl(
+            self.0,
+            code,
+            (input as *const I).cast(),
+            mem::size_of_val(input) as u32,
+            (output as *mut O).cast(),
+            mem::size_of_val(output) as u32,
+            &mut returned,
+            ptr::null_mut(),
+        );
+        if ok != 0 { Ok(returned) } else { Err(GetLastError()) }
     }
 
     pub fn raw(&self) -> HANDLE {

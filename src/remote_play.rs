@@ -28,7 +28,7 @@ const BUS_SERVICES: [&str; 2] = ["Parsec", "Nefarius VirtualPad Driver Service"]
 /// Uncloaks the DualSense, stops the services that use ViGEmBus and pauses the virtual gamepad buses.
 /// Returns `false` if a game or another app keeps one of them busy; call it again to retry.
 pub fn pause() -> bool {
-    let _ = HidHideClient::clear_session_blacklist();
+    HidHideClient::clear_session_blacklist();
     let _ = HidHideClient::set_active(false);
     if !is_elevated() {
         return false;

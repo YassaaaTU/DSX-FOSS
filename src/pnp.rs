@@ -2,7 +2,7 @@
 //! eviction (exclusive-open probe + `DICS_PROPCHANGE` device restart).
 
 use crate::dualsense::TransportType;
-use crate::win::{from_wide, wide, Event, Handle};
+use crate::win::{from_wide, wide, Event, Handle, SHARED};
 use std::ffi::c_void;
 use std::time::Duration;
 use std::{mem, ptr};
@@ -21,14 +21,9 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidP_GetCaps, HIDP_CAPS, HIDP_STATUS_SUCCESS,
 };
-use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
-};
-use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{ReadFile, FILE_FLAG_OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// SetupAPI device-information set, destroyed on drop.
 pub struct DevInfoSet(HDEVINFO);
@@ -331,19 +326,8 @@ pub struct HidDevice {
 }
 
 impl HidDevice {
-    fn open(path_w: &[u16], share_mode: u32) -> Result<Self, u32> {
-        let h = unsafe {
-            CreateFileW(
-                path_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                share_mode,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            )
-        };
-        let handle = Handle::new(h).ok_or_else(|| unsafe { GetLastError() })?;
+    fn open(path: &str, share_mode: u32) -> Result<Self, u32> {
+        let handle = Handle::open_device(path, share_mode, FILE_FLAG_OVERLAPPED)?;
         let (input_len, output_len, feature_len) = report_lengths(handle.raw()).unwrap_or((0, 0, 0));
         Ok(Self { handle, input_len, output_len, feature_len })
     }
@@ -393,8 +377,8 @@ pub fn open_dualsense(dev: &DiscoveredDualSense, allow_bounce: bool, force_bounc
         return Err("Bluetooth DualSense is asleep or out of range".into());
     }
 
-    let mut path_w = wide(&dev.device_path);
-    let mut opened = if force_bounce { Err(0) } else { HidDevice::open(&path_w, 0) };
+    let mut path = dev.device_path.clone();
+    let mut opened = if force_bounce { Err(0) } else { HidDevice::open(&path, 0) };
 
     if opened.is_err() && allow_bounce {
         restart_hid_device_node(&dev.instance_id);
@@ -404,16 +388,16 @@ pub fn open_dualsense(dev: &DiscoveredDualSense, allow_bounce: bool, force_bounc
             .into_iter()
             .find(|d| d.instance_id.eq_ignore_ascii_case(&dev.instance_id))
         {
-            path_w = wide(&fresh.device_path);
+            path = fresh.device_path;
         }
-        opened = HidDevice::open(&path_w, 0);
+        opened = HidDevice::open(&path, 0);
     }
 
     // A Windows-internal client can still hold the device: fall back to shared access
     // (HidHide keeps blocking every non-whitelisted user-mode app either way).
     let device = match opened {
         Ok(device) => device,
-        Err(_) => HidDevice::open(&path_w, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        Err(_) => HidDevice::open(&path, SHARED)
             .map_err(|e| format!("Failed to open DualSense HID handle (Win32 error {e})"))?,
     };
 
@@ -452,38 +436,12 @@ pub fn disconnect_bluetooth(address: u64) -> Result<(), String> {
         set.map(|set| set.interfaces(guid).map(|(path, _)| path).collect::<Vec<_>>()).unwrap_or_default()
     });
     for path in radios {
-        let h = unsafe {
-            CreateFileW(
-                wide(&path).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            )
-        };
-        let Some(radio) = Handle::new(h) else {
-            error = Some(unsafe { GetLastError() });
-            continue;
-        };
-        let mut returned = 0u32;
-        let ok = unsafe {
-            DeviceIoControl(
-                radio.raw(),
-                IOCTL_BTH_DISCONNECT_DEVICE,
-                &address as *const u64 as *const c_void,
-                mem::size_of::<u64>() as u32,
-                ptr::null_mut(),
-                0,
-                &mut returned,
-                ptr::null_mut(),
-            )
-        };
-        if ok != 0 {
-            return Ok(());
+        let result = Handle::open_device(&path, SHARED, 0)
+            .and_then(|radio| unsafe { radio.ioctl(IOCTL_BTH_DISCONNECT_DEVICE, &address, &mut ()) });
+        match result {
+            Ok(_) => return Ok(()),
+            Err(e) => error = Some(e),
         }
-        error = Some(unsafe { GetLastError() });
     }
     Err(error.map_or_else(|| "no Bluetooth radio found".into(), |e| format!("Bluetooth error {e}")))
 }
@@ -491,7 +449,7 @@ pub fn disconnect_bluetooth(address: u64) -> Result<(), String> {
 /// Returns `true` if the HID device delivers an input report within `timeout_ms`. Tells a live
 /// Bluetooth DualSense apart from a powered-off "ghost" node without ever blocking longer than that.
 pub fn is_streaming(device_path: &str, timeout_ms: u32) -> bool {
-    let Ok(device) = HidDevice::open(&wide(device_path), FILE_SHARE_READ | FILE_SHARE_WRITE) else {
+    let Ok(device) = HidDevice::open(device_path, SHARED) else {
         return false;
     };
     let Some(event) = Event::new(true) else { return false };

@@ -313,7 +313,7 @@ impl Cloak {
         }
         if !self.whitelisted {
             // Never cloak without our own whitelist entry: that would hide the controller from us too.
-            if HidHideClient::ensure_self_whitelisted_and_sanitize_steam(true).is_err() {
+            if HidHideClient::whitelist_self().is_err() {
                 return;
             }
             self.whitelisted = true;
@@ -342,7 +342,7 @@ impl Cloak {
             self.added.clear();
         }
         if !self.submitted.is_empty() {
-            let _ = HidHideClient::clear_session_blacklist();
+            HidHideClient::clear_session_blacklist();
             self.submitted.clear();
         }
         if self.active {

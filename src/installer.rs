@@ -146,7 +146,7 @@ pub fn run_uninstaller(silent: bool) {
     if HidHideClient::is_present() {
         let _ = HidHideClient::uncloak_instance_ids(&crate::pnp::known_dualsense_ids());
         let _ = HidHideClient::unwhitelist_self();
-        let _ = HidHideClient::clear_session_blacklist();
+        HidHideClient::clear_session_blacklist();
         let _ = HidHideClient::set_active(false);
     }
 
