@@ -568,7 +568,8 @@ impl VirtualController {
             ver.size,
             ptr::null_mut(),
             0,
-        )?;
+        )
+        .map_err(|e| format!("Version check failed (error {e})"))?;
 
         // 2. Plug in target on the lowest available serial slot (1..65535)
         let (t_code, vid, pid) = match target_type {
@@ -635,6 +636,7 @@ impl VirtualController {
             .ok_or_else(|| "ViGEmBus driver interface not found. Please install ViGEmBus v1.22.0.".into())
     }
 
+    /// Sends a request to ViGEmBus and waits for the answer. Fails with the Windows error code.
     fn sync_ioctl(
         &self,
         ioctl: u32,
@@ -642,49 +644,23 @@ impl VirtualController {
         in_size: u32,
         out_ptr: *mut c_void,
         out_size: u32,
-    ) -> Result<u32, String> {
+    ) -> Result<(), u32> {
+        let (bus, mut transferred) = (self.bus.raw(), 0);
         let mut overlapped: OVERLAPPED = unsafe { mem::zeroed() };
         overlapped.hEvent = self.io_event.raw();
-        let mut transferred: u32 = 0;
-
-        let res = unsafe {
-            DeviceIoControl(
-                self.bus.raw(),
-                ioctl,
-                in_ptr,
-                in_size,
-                out_ptr,
-                out_size,
-                &mut transferred,
-                &mut overlapped,
-            )
-        };
-        if res == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                return Err(format!("ViGEm IOCTL 0x{:X} failed with error {}", ioctl, err));
+        unsafe {
+            if DeviceIoControl(bus, ioctl, in_ptr, in_size, out_ptr, out_size, &mut transferred, &mut overlapped) == 0 {
+                let err = GetLastError();
+                if err != ERROR_IO_PENDING {
+                    return Err(err);
+                }
+            }
+            // bWait = TRUE: `overlapped` lives on this stack frame, so never return while it is in flight.
+            if GetOverlappedResult(bus, &overlapped, &mut transferred, 1) == 0 {
+                return Err(GetLastError());
             }
         }
-
-        // bWait = TRUE: `overlapped` lives on this stack frame, so never return while it is in flight.
-        let ok = unsafe { GetOverlappedResult(self.bus.raw(), &overlapped, &mut transferred, 1) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            // In ViGEmBus `Ds4Pdo.cpp` / `XusbPdo.cpp`, `WdfIoQueueRetrieveNextRequest(_PendingUsbInRequests)`
-            // returns `STATUS_NO_MORE_ENTRIES` (`ERROR_NO_MORE_ITEMS` = 259) when no USB Interrupt IN
-            // IRP is currently queued by the OS/game. Official `ViGEmClient.cpp` treats this as success.
-            if err == ERROR_NO_MORE_ITEMS
-                && (ioctl == IOCTL_XUSB_SUBMIT_REPORT || ioctl == IOCTL_DS4_SUBMIT_REPORT)
-            {
-                return Ok(0);
-            }
-            return Err(format!(
-                "ViGEm GetOverlappedResult 0x{:X} failed with error {}",
-                ioctl, err
-            ));
-        }
-
-        Ok(transferred)
+        Ok(())
     }
 
     pub fn target_type(&self) -> EmulationTarget {
@@ -703,19 +679,13 @@ impl VirtualController {
             user_index: 0,
         };
         let ptr = &mut req as *mut _ as *mut c_void;
-        if self
-            .sync_ioctl(IOCTL_XUSB_GET_USER_INDEX, ptr, req.size, ptr, req.size)
-            .is_ok()
-        {
-            Some(req.user_index)
-        } else {
-            None
-        }
+        let known = self.sync_ioctl(IOCTL_XUSB_GET_USER_INDEX, ptr, req.size, ptr, req.size).is_ok();
+        known.then_some(req.user_index)
     }
 
     /// Submits a parsed `DualSenseState` to the virtual controller with sub-millisecond latency.
-    pub fn update_from_dualsense(&mut self, state: &DualSenseState, deadzone: f32) -> Result<(), String> {
-        match self.target_type {
+    pub fn update_from_dualsense(&mut self, state: &DualSenseState, deadzone: f32) -> Result<(), u32> {
+        let sent = match self.target_type {
             EmulationTarget::Xbox360 => {
                 let report = XUsbReport::from_dualsense(state, deadzone);
                 // The DualSense streams ~250 reports/s even when untouched; XInput only needs changes
@@ -728,14 +698,10 @@ impl VirtualController {
                     serial_no: self.serial_no,
                     report,
                 };
-                self.sync_ioctl(
-                    IOCTL_XUSB_SUBMIT_REPORT,
-                    &mut req as *mut _ as *mut c_void,
-                    req.size,
-                    ptr::null_mut(),
-                    0,
-                )?;
-                self.last_xusb = Some(report);
+                let ptr = &mut req as *mut _ as *mut c_void;
+                let sent = self.sync_ioctl(IOCTL_XUSB_SUBMIT_REPORT, ptr, req.size, ptr::null_mut(), 0);
+                self.last_xusb = sent.is_ok().then_some(report);
+                sent
             }
             EmulationTarget::DualShock4 => {
                 self.ds4_packet_counter = self.ds4_packet_counter.wrapping_add(1);
@@ -744,16 +710,15 @@ impl VirtualController {
                     serial_no: self.serial_no,
                     report: DS4ReportEx::from_dualsense(state, deadzone, self.ds4_packet_counter),
                 };
-                self.sync_ioctl(
-                    IOCTL_DS4_SUBMIT_REPORT,
-                    &mut req as *mut _ as *mut c_void,
-                    req.size,
-                    ptr::null_mut(),
-                    0,
-                )?;
+                let ptr = &mut req as *mut _ as *mut c_void;
+                self.sync_ioctl(IOCTL_DS4_SUBMIT_REPORT, ptr, req.size, ptr::null_mut(), 0)
             }
+        };
+        match sent {
+            // Windows wasn't reading the controller just now, so ViGEmBus dropped the report. The next one follows.
+            Err(ERROR_NO_MORE_ITEMS) => Ok(()),
+            result => result,
         }
-        Ok(())
     }
 
     /// Queues the asynchronous force-feedback request. Only marks it pending if the driver accepted it;
