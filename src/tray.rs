@@ -79,7 +79,8 @@ const JOB_UPDATE: u8 = 2;
 const JOB_AUTOSTART: u8 = 4;
 
 enum Job {
-    Drivers(Result<String, String>),
+    /// Whether Windows has to restart to finish the installation.
+    Drivers(Result<bool, String>),
     Update(Option<UpdateInfo>),
     Autostart(Result<(), String>),
 }
@@ -104,6 +105,9 @@ struct Ui {
     icon_small: Cell<HICON>,
     icon_big: Cell<HICON>,
     drivers: Cell<DriverHealth>,
+    drivers_checked: Cell<bool>,
+    restart_needed: Cell<bool>,
+    update_failed: Cell<bool>,
     autostart: Cell<bool>,
     jobs: Cell<u8>,
     msg_taskbar_created: Cell<u32>,
@@ -121,6 +125,9 @@ thread_local! {
             icon_small: Cell::new(ptr::null_mut()),
             icon_big: Cell::new(ptr::null_mut()),
             drivers: Cell::new(DriverHealth { vigem: BusState::Missing, hidhide_installed: false }),
+            drivers_checked: Cell::new(false),
+            restart_needed: Cell::new(false),
+            update_failed: Cell::new(false),
             autostart: Cell::new(false),
             jobs: Cell::new(0),
             msg_taskbar_created: Cell::new(0),
@@ -536,7 +543,10 @@ unsafe fn draw_control(ctrl: HWND, hdc: HDC, rc: &RECT, item_state: u32) {
         _ => false,
     };
     let suggested = match id {
-        IDC_BTN_DRIVERS => !UI.with(|ui| ui.drivers.get()).all_ready() && !is_remote_play(&shared().status()),
+        IDC_BTN_DRIVERS => {
+            let done = UI.with(|ui| ui.drivers.get().all_ready() || ui.restart_needed.get());
+            !done && !is_remote_play(&shared().status())
+        }
         IDC_BTN_UPDATE => shared().update_info().update_available,
         _ => false,
     };
@@ -753,8 +763,11 @@ unsafe fn refresh(hwnd: HWND) {
         }
     } else if rp {
         ("Paused for Remote Play", "Check")
+    } else if UI.with(|ui| ui.restart_needed.get()) {
+        ("Restart Windows to finish", "Check")
     } else {
         match (drv.vigem, drv.hidhide_installed) {
+            (BusState::Ready, true) if UI.with(|ui| ui.drivers_checked.get()) => ("Drivers are working", "Check"),
             (BusState::Ready, true) => ("Drivers installed", "Check"),
             (BusState::Disabled, true) => ("ViGEmBus driver disabled", "Enable"),
             (BusState::Missing, true) => ("ViGEmBus driver missing", "Install"),
@@ -769,7 +782,9 @@ unsafe fn refresh(hwnd: HWND) {
     let (version, button) = match (&update.latest_tag, update.update_available) {
         (Some(tag), true) => (format!("Version {} is available", tag.trim_start_matches('v')), "Download"),
         _ if jobs & JOB_UPDATE != 0 => ("Checking for updates...".into(), "Checking..."),
-        _ => (format!("Version {CURRENT_VERSION}"), "Check for updates"),
+        _ if UI.with(|ui| ui.update_failed.get()) => ("Couldn't reach GitHub".into(), "Try again"),
+        (Some(_), false) => (format!("Version {CURRENT_VERSION} is up to date"), "Check for updates"),
+        (None, _) => (format!("Version {CURRENT_VERSION}"), "Check for updates"),
     };
     set_text(hwnd, IDC_LBL_VERSION, &version);
     set_text(hwnd, IDC_BTN_UPDATE, button);
@@ -783,22 +798,24 @@ unsafe fn on_command(hwnd: HWND, id: i32) {
         IDM_RECLOAK | IDC_BTN_EVICT => shared.request_reconnect(true),
         IDM_DISCONNECT | IDC_BTN_DISCONNECT => shared.request_disconnect(),
         IDC_BTN_DRIVERS => {
-            if start_job(hwnd, JOB_DRIVERS, || Job::Drivers(install_missing_drivers())) {
+            let health = DriverHealth::check();
+            UI.with(|ui| {
+                ui.drivers.set(health);
+                ui.drivers_checked.set(true);
+            });
+            if !health.all_ready() && start_job(hwnd, JOB_DRIVERS, || Job::Drivers(install_missing_drivers())) {
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_DRIVERS), 0);
-                refresh(hwnd);
             }
+            refresh(hwnd);
         }
         IDC_BTN_UPDATE | IDM_CHECK_UPDATES => {
             let info = shared.update_info();
-            match info.release_url.filter(|_| info.update_available) {
-                Some(url) => open_url_in_browser(&url),
-                None => {
-                    let repo = shared.config().github_repo;
-                    if start_job(hwnd, JOB_UPDATE, move || Job::Update(check_latest_release_out_of_process(&repo))) {
-                        refresh(hwnd);
-                    }
-                }
+            if let Some(url) = info.release_url.filter(|_| info.update_available) {
+                return open_url_in_browser(&url);
             }
+            let repo = shared.config().github_repo;
+            start_job(hwnd, JOB_UPDATE, move || Job::Update(check_latest_release_out_of_process(&repo)));
+            show_window(hwnd); // The result appears there, also when asked for in the tray menu.
         }
         IDCANCEL => {
             ShowWindow(hwnd, SW_HIDE);
@@ -888,55 +905,36 @@ unsafe fn on_job_done(hwnd: HWND, bit: u8, job: Job) {
     let shared = shared();
     match job {
         Job::Drivers(result) => {
-            UI.with(|ui| ui.drivers.set(DriverHealth::check()));
+            UI.with(|ui| {
+                ui.drivers.set(DriverHealth::check());
+                ui.restart_needed.set(result == Ok(true));
+            });
             shared.notify_devices_changed();
             EnableWindow(GetDlgItem(hwnd, IDC_BTN_DRIVERS), 1);
             refresh(hwnd);
-            match result {
-                Ok(text) => message(hwnd, &text, "DSX-FOSS Driver Manager", false),
-                Err(text) => message(hwnd, &text, "DSX-FOSS Driver Setup Error", true),
+            if let Err(text) = result {
+                show_error(hwnd, &text);
             }
         }
-        Job::Update(None) => {
-            refresh(hwnd);
-            let repo = shared.config().github_repo;
-            message(
-                hwnd,
-                &format!(
-                    "Could not reach GitHub Releases for '{repo}' (offline, or nothing published yet).\n\n\
-                     DSX-FOSS works fully offline; no internet connection is required."
-                ),
-                "DSX-FOSS Update Check",
-                false,
-            );
-        }
-        Job::Update(Some(info)) => {
-            let (available, tag, url) = (info.update_available, info.latest_tag.clone(), info.release_url.clone());
-            shared.set_update_info(info);
-            refresh(hwnd);
-            if available {
-                if let Some(url) = url {
-                    open_url_in_browser(&url);
-                }
-                let tag = tag.unwrap_or_default();
-                message(hwnd, &format!("Version {tag} is available. Opening the GitHub release page..."), "DSX-FOSS Update Available", false);
-            } else {
-                message(hwnd, &format!("You are running the latest version (v{CURRENT_VERSION})."), "DSX-FOSS Update Check", false);
+        Job::Update(info) => {
+            UI.with(|ui| ui.update_failed.set(info.is_none()));
+            if let Some(info) = info {
+                shared.set_update_info(info);
             }
+            refresh(hwnd);
         }
         Job::Autostart(result) => {
             UI.with(|ui| ui.autostart.set(installer::autostart_enabled()));
             sync_controls(hwnd);
             if let Err(text) = result {
-                message(hwnd, &text, "DSX-FOSS Autostart", true);
+                show_error(hwnd, &text);
             }
         }
     }
 }
 
-unsafe fn message(hwnd: HWND, text: &str, title: &str, warning: bool) {
-    let icon = if warning { MB_ICONWARNING } else { MB_ICONINFORMATION };
-    MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), MB_OK | icon | MB_SETFOREGROUND);
+unsafe fn show_error(hwnd: HWND, text: &str) {
+    MessageBoxW(hwnd, wide(text).as_ptr(), wide("DSX-FOSS").as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
 }
 
 unsafe fn show_menu(hwnd: HWND) {
@@ -970,7 +968,8 @@ unsafe fn show_menu(hwnd: HWND) {
     add(menu, MF_POPUP, preset_menu(TRIGGERS, &cfg, IDM_TRIGGERS) as usize, "Adaptive triggers");
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     add(menu, check(autostart) | grayed(jobs & JOB_AUTOSTART != 0), IDM_AUTOSTART as usize, "Start with Windows");
-    add(menu, MF_STRING, IDM_CHECK_UPDATES as usize, "Check for updates");
+    let update = if shared.update_info().update_available { "Download update" } else { "Check for updates" };
+    add(menu, MF_STRING, IDM_CHECK_UPDATES as usize, update);
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     add(menu, MF_STRING, IDM_EXIT as usize, "Quit");
 

@@ -51,7 +51,7 @@ fn main() {
     if has("--install-drivers") {
         attach_console();
         match driver_setup::install_missing_drivers() {
-            Ok(msg) => println!("{msg}"),
+            Ok(restart) => println!("The drivers are installed.{}", if restart { " Restart Windows to finish." } else { "" }),
             Err(err) => eprintln!("Driver installation error: {err}"),
         }
         return;

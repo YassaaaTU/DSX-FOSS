@@ -14,19 +14,16 @@ use std::process::Command;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 struct Driver {
-    name: &'static str,
     /// Offline installers are matched by this file-name prefix (any version).
     prefix: &'static str,
     url: &'static str,
 }
 
 const VIGEMBUS: Driver = Driver {
-    name: "ViGEmBus v1.22.0",
     prefix: "ViGEmBus",
     url: "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe",
 };
 const HIDHIDE: Driver = Driver {
-    name: "HidHide v1.5.230",
     prefix: "HidHide",
     url: "https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe",
 };
@@ -56,21 +53,18 @@ pub fn offline_drivers_dir() -> PathBuf {
         .join("drivers")
 }
 
-/// Enables or installs whatever is missing, and says what it did.
+/// Enables or installs whatever is missing. Returns whether Windows has to restart to finish that.
 ///
 /// Installers already in `drivers\` are used first (`ViGEmBus*.exe` / `HidHide*.exe`, newest name wins).
 /// Otherwise the official one is downloaded there, so that later offline installs work. Either way it runs
 /// only if it's validly signed by Nefarius.
-pub fn install_missing_drivers() -> Result<String, String> {
+pub fn install_missing_drivers() -> Result<bool, String> {
     let health = DriverHealth::check();
-    let mut done = Vec::new();
-    let mut restart = false;
-
     if health.vigem == BusState::Disabled {
         enable_vigembus()?;
-        done.push("ViGEmBus is enabled again".to_string());
     }
     let dir = offline_drivers_dir();
+    let mut restart = false;
     for (missing, driver) in [(health.vigem == BusState::Missing, &VIGEMBUS), (!health.hidhide_installed, &HIDHIDE)] {
         if missing {
             let installer = match find_offline_installer(&dir, driver.prefix) {
@@ -78,15 +72,9 @@ pub fn install_missing_drivers() -> Result<String, String> {
                 None => download(driver.url, &dir)?,
             };
             restart |= run_verified_installer(&installer)?;
-            done.push(format!("{} is installed", driver.name));
         }
     }
-
-    Ok(match (done.is_empty(), restart) {
-        (true, _) => "Both drivers, ViGEmBus and HidHide, are installed and working.".into(),
-        (false, false) => format!("{}.", done.join(" and ")),
-        (false, true) => format!("{}. Restart Windows to finish.", done.join(" and ")),
-    })
+    Ok(restart)
 }
 
 /// Enables ViGEmBus, through an elevated copy of this program if necessary.

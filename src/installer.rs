@@ -118,15 +118,14 @@ pub fn run_installer(silent: bool) {
 
     create_shortcuts(&target_exe);
     register_uninstaller(&target_dir, &target_exe);
-    if !DriverHealth::check().all_ready() {
-        let _ = install_missing_drivers();
-    }
+    let restart = !DriverHealth::check().all_ready() && install_missing_drivers() == Ok(true);
     let _ = Command::new(&target_exe).spawn();
 
     show_msg(
         &format!(
             "DSX-FOSS v{CURRENT_VERSION} is installed and running.\n\n\
-             Find it in the notification area, on the Desktop, or in the Start menu."
+             Find it in the notification area, on the Desktop, or in the Start menu.{}",
+            if restart { "\n\nRestart Windows to finish installing the drivers." } else { "" }
         ),
         silent,
     );
