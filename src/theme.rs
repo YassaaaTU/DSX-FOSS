@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS,
+    SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS,
 };
 
 /// `0xAARRGGBB`, not premultiplied, like the color values in WinUI's theme files.
@@ -155,6 +155,12 @@ fn high_contrast() -> bool {
     let mut hc = HighContrast { size: mem::size_of::<HighContrast>() as u32, flags: 0, scheme: ptr::null_mut() };
     let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.size, (&mut hc as *mut HighContrast).cast(), 0) };
     ok != 0 && hc.flags & 1 != 0 // HCF_HIGHCONTRASTON
+}
+
+/// Whether Windows' "Animation effects" setting is on.
+pub fn motion_enabled() -> bool {
+    let mut on = 0i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) == 0 || on != 0 }
 }
 
 /// Reads the system's look, applies it to the title bar, the backdrop and popup menus, and returns the

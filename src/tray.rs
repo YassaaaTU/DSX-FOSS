@@ -19,6 +19,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use std::{mem, ptr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -50,9 +51,13 @@ const WM_APP_JOB_DONE: u32 = WM_APP + 3;
 const TIMER_DEVICES: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
 const TIMER_THEME: usize = 3;
+const TIMER_MOTION: usize = 4;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_CONTROLPARENT;
+
+/// How long a control takes to change its look, in seconds.
+const MOTION: f32 = 0.15;
 
 // Tray menu commands
 const IDM_OPEN_GUI: i32 = 1000;
@@ -79,10 +84,20 @@ enum Job {
     Autostart(Result<(), String>),
 }
 
+/// A control's look, which follows its state over a few frames instead of jumping.
+#[derive(Clone, Copy)]
+struct Motion {
+    /// How far it's switched on, under the mouse and pressed, from 0 to 1.
+    look: [f32; 3],
+    /// When it was last drawn, as long as it's still changing.
+    frame: Option<Instant>,
+}
+
 /// UI-thread state. Cells only, borrowed for an instant, so message re-entrancy (MessageBox,
 /// TrackPopupMenu pump messages) can never trip a borrow.
 struct Ui {
     style: Cell<Style>,
+    motion: [Cell<Option<Motion>>; CONTROLS.len()],
     connected: Cell<bool>,
     /// The window procedure of standard labels.
     static_proc: Cell<isize>,
@@ -100,6 +115,7 @@ thread_local! {
     static UI: Ui = const {
         Ui {
             style: Cell::new(Style { pal: Palette::LIGHT, fonts: Fonts::NONE, dpi: 96 }),
+            motion: [const { Cell::new(None) }; CONTROLS.len()],
             connected: Cell::new(false),
             static_proc: Cell::new(0),
             icon_small: Cell::new(ptr::null_mut()),
@@ -325,6 +341,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     KillTimer(hwnd, TIMER_THEME);
                     apply_theme(hwnd);
                 }
+                TIMER_MOTION => {
+                    KillTimer(hwnd, TIMER_MOTION);
+                    UI.with(|ui| {
+                        for (c, motion) in CONTROLS.iter().zip(&ui.motion) {
+                            if motion.get().is_some_and(|m| m.frame.is_some()) {
+                                InvalidateRect(GetDlgItem(hwnd, c.id), ptr::null(), 0);
+                            }
+                        }
+                    });
+                }
                 TIMER_TRAY_RETRY if tray_icon(hwnd, NIM_ADD) => {
                     KillTimer(hwnd, TIMER_TRAY_RETRY);
                 }
@@ -500,11 +526,11 @@ unsafe fn repaint(hwnd: HWND) {
 /// Draws a control. `item_state` has the `CDIS_*` flags of a button.
 unsafe fn draw_control(ctrl: HWND, hdc: HDC, rc: &RECT, item_state: u32) {
     let id = GetDlgCtrlID(ctrl);
-    let Some(control) = CONTROLS.iter().find(|c| c.id == id) else { return };
+    let Some(i) = CONTROLS.iter().position(|c| c.id == id) else { return };
     let style = UI.with(|ui| ui.style.get());
-    let Some(mut canvas) = Canvas::new(hdc, *rc, style.pal.behind(control.on_card())) else { return };
+    let Some(mut canvas) = Canvas::new(hdc, *rc, style.pal.behind(CONTROLS[i].on_card())) else { return };
 
-    let on = match control.kind {
+    let on = match CONTROLS[i].kind {
         Kind::Icon => UI.with(|ui| ui.connected.get()),
         Kind::Toggle(_) => SendMessageW(ctrl, BM_GETCHECK, 0, 0) != 0,
         _ => false,
@@ -523,9 +549,29 @@ unsafe fn draw_control(ctrl: HWND, hdc: HDC, rc: &RECT, item_state: u32) {
         // Only after keyboard use, like every native control (UISF_HIDEFOCUS = 1).
         focus: is(CDIS_FOCUS) && SendMessageW(ctrl, WM_QUERYUISTATE, 0, 0) & 1 == 0,
         suggested,
-        look: [on, is(CDIS_HOT), is(CDIS_SELECTED)].map(|on| on as u8 as f32),
+        look: move_look(GetParent(ctrl), i, [on, is(CDIS_HOT), is(CDIS_SELECTED)]),
     };
-    control.draw(&mut canvas, rc, &state, &style);
+    CONTROLS[i].draw(&mut canvas, rc, &state, &style);
+}
+
+/// Moves control `i` a bit closer to the look it should have, and returns how it looks now. Until it's there,
+/// a timer asks for the next frame; an idle window has no timer.
+unsafe fn move_look(hwnd: HWND, i: usize, target: [bool; 3]) -> [f32; 3] {
+    let target = target.map(|on| on as u8 as f32);
+    let Motion { mut look, frame } = UI.with(|ui| ui.motion[i].get()).unwrap_or(Motion { look: target, frame: None });
+    if look != target && !theme::motion_enabled() {
+        look = target;
+    }
+    let step = frame.map_or(0.0, |t| t.elapsed().as_secs_f32() / MOTION);
+    for (now, target) in look.iter_mut().zip(target) {
+        *now += (target - *now).clamp(-step, step);
+    }
+    let frame = (look != target).then(Instant::now);
+    if frame.is_some() {
+        SetTimer(hwnd, TIMER_MOTION, USER_TIMER_MINIMUM, None);
+    }
+    UI.with(|ui| ui.motion[i].set(Some(Motion { look, frame })));
+    look
 }
 
 /// Adds, updates or removes the notification-area icon. Returns `false` if Explorer refused.
