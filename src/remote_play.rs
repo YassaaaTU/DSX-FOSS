@@ -10,6 +10,7 @@ use crate::win::{data_dir, is_elevated, wide, Handle};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::{mem, ptr};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -18,7 +19,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, GetServiceKeyNameW, OpenSCManagerW, OpenServiceW,
     QueryServiceStatus, StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOP_PENDING,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
@@ -52,8 +53,9 @@ pub fn resume() {
         return;
     }
     for bus in BusNode::all() {
-        // DSX-FOSS can't work without ViGEmBus. A G2 bus that the user disabled stays disabled.
-        if bus.state == NodeState::Paused || (bus.state == NodeState::Disabled && bus.is_vigembus) {
+        // DSX-FOSS can't work without ViGEmBus. A G2 bus that the user disabled stays disabled. `Failed` can
+        // be a pause that Windows is still working on, after a crash.
+        if bus.state != NodeState::Running && (bus.is_vigembus || bus.state != NodeState::Disabled) {
             bus.enable();
         }
     }
@@ -139,14 +141,17 @@ fn open_service(name: &str, access: u32) -> Option<ScHandle> {
     (!svc.is_null()).then_some(ScHandle(svc))
 }
 
-fn is_running(svc: &ScHandle) -> bool {
+fn is_in_state(svc: &ScHandle, state: u32) -> bool {
     let mut status: SERVICE_STATUS = unsafe { mem::zeroed() };
-    unsafe { QueryServiceStatus(svc.0, &mut status) != 0 && status.dwCurrentState == SERVICE_RUNNING }
+    unsafe { QueryServiceStatus(svc.0, &mut status) != 0 && status.dwCurrentState == state }
 }
 
 /// Asks a running service to stop, noting it for [`resume`] first. Returns `false` if it wasn't running.
 fn stop_service(name: &str) -> bool {
-    let Some(svc) = open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS).filter(is_running) else { return false };
+    let Some(svc) = open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS) else { return false };
+    if !is_in_state(&svc, SERVICE_RUNNING) {
+        return false;
+    }
     if let Some(file) = stopped_services_file() {
         let _ = OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| writeln!(f, "{name}"));
     }
@@ -156,9 +161,13 @@ fn stop_service(name: &str) -> bool {
 }
 
 fn start_service(name: &str) {
-    if let Some(svc) = open_service(name, SERVICE_START) {
-        unsafe { StartServiceW(svc.0, 0, ptr::null()) };
+    let Some(svc) = open_service(name, SERVICE_START | SERVICE_QUERY_STATUS) else { return };
+    // If PS Remote Play closed right after it started, the service may still be stopping.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_in_state(&svc, SERVICE_STOP_PENDING) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
+    unsafe { StartServiceW(svc.0, 0, ptr::null()) };
 }
 
 #[cfg(test)]
@@ -176,7 +185,7 @@ mod tests {
 
     #[test]
     fn test_service_lookup() {
-        assert!(open_service("RpcSs", SERVICE_QUERY_STATUS).is_some_and(|svc| is_running(&svc))); // always runs
+        assert!(open_service("RpcSs", SERVICE_QUERY_STATUS).is_some_and(|svc| is_in_state(&svc, SERVICE_RUNNING))); // always runs
         assert!(open_service("definitely-not-a-service-dsx", SERVICE_QUERY_STATUS).is_none());
     }
 }
