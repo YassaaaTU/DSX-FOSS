@@ -881,11 +881,12 @@ unsafe fn sync_controls(hwnd: HWND) {
     set_checked(hwnd, IDC_TGL_CLOSE_TO_TRAY, cfg.close_to_tray);
 }
 
-/// Title and one-line summary for the header.
-fn header_text(st: &RuntimeStatus) -> (String, String) {
-    let Some(pad) = st.pad else {
-        let title = if st.remote_play_mode_active { "PS Remote Play mode" } else { "No controller" };
-        return (title.into(), st.status_text.clone());
+/// Title and one-line summary for the header and the tray icon's tooltip.
+fn status_text(st: &RuntimeStatus) -> (&'static str, String) {
+    let pad = match st {
+        RuntimeStatus::Connected(pad) => pad,
+        RuntimeStatus::Waiting(text) => return ("No controller", text.clone()),
+        RuntimeStatus::RemotePlay(text) => return ("PS Remote Play mode", text.clone()),
     };
     let mut parts = vec![match pad.transport {
         TransportType::Usb => "USB".to_string(),
@@ -897,14 +898,22 @@ fn header_text(st: &RuntimeStatus) -> (String, String) {
         Some((pct, _)) => parts.push(format!("Battery {pct}%")),
         None => {}
     }
-    parts.push(st.vigem_slot.map_or_else(|| "DualShock 4".into(), |s| format!("Player {}", s + 1)));
-    parts.push(if st.hidhide_active { "Hidden from other apps" } else { "Visible to all apps" }.into());
-    let title = if pad.edge { "DualSense Edge" } else { "DualSense" };
-    (title.into(), parts.join("  \u{00B7}  "))
+    parts.push(match (pad.target, pad.slot) {
+        (EmulationTarget::DualShock4, _) => "DualShock 4".into(),
+        (EmulationTarget::Xbox360, Some(slot)) => format!("Player {}", slot + 1),
+        (EmulationTarget::Xbox360, None) => "Xbox 360".into(),
+    });
+    parts.push(if pad.hidden { "Hidden from other apps" } else { "Visible to all apps" }.into());
+    (if pad.edge { "DualSense Edge" } else { "DualSense" }, parts.join("  \u{00B7}  "))
 }
 
 fn is_bluetooth(st: &RuntimeStatus) -> bool {
-    st.pad.is_some_and(|p| p.transport == TransportType::Bluetooth)
+    matches!(st, RuntimeStatus::Connected(pad) if pad.transport == TransportType::Bluetooth)
+}
+
+/// Whether PS Remote Play mode is on, by request or because PS Remote Play runs.
+fn is_remote_play(st: &RuntimeStatus) -> bool {
+    shared().remote_play_manual() || matches!(st, RuntimeStatus::RemotePlay(_))
 }
 
 /// Repaints the status from the worker's latest status and shows any pending notification.
@@ -912,7 +921,8 @@ unsafe fn refresh(hwnd: HWND) {
     let shared = shared();
     let st = shared.status();
 
-    let tip = format!("DSX-FOSS: {}", st.status_text);
+    let (title, subtitle) = status_text(&st);
+    let tip = format!("DSX-FOSS: {title}\n{subtitle}");
     let tip_changed = UI.with(|ui| {
         let mut last = ui.last_tip.borrow_mut();
         (*last != tip).then(|| *last = tip).is_some()
@@ -927,16 +937,16 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
 
-    let (title, subtitle) = header_text(&st);
-    set_text(hwnd, IDC_TITLE, &title);
+    set_text(hwnd, IDC_TITLE, title);
     set_text(hwnd, IDC_SUBTITLE, &subtitle);
-    if UI.with(|ui| ui.connected.replace(st.pad.is_some())) != st.pad.is_some() {
+    let connected = matches!(st, RuntimeStatus::Connected(_));
+    if UI.with(|ui| ui.connected.replace(connected)) != connected {
         InvalidateRect(GetDlgItem(hwnd, IDC_ICON), ptr::null(), 1);
     }
     enable(hwnd, IDC_BTN_DISCONNECT, is_bluetooth(&st));
 
     let (drv, jobs) = UI.with(|ui| (ui.drivers.get(), ui.jobs.get()));
-    let rp = st.remote_play_mode_active || shared.remote_play_manual();
+    let rp = is_remote_play(&st);
     set_text(hwnd, IDC_LBL_REMOTE_PLAY, if rp { "PS Remote Play mode is on" } else { "PS Remote Play mode" });
     set_text(hwnd, IDC_BTN_REMOTE_PLAY, if rp { "Turn off" } else { "Turn on" });
 
@@ -946,7 +956,7 @@ unsafe fn refresh(hwnd: HWND) {
         } else {
             ("Installing drivers...", "Installing...")
         }
-    } else if st.remote_play_mode_active {
+    } else if rp {
         ("Drivers paused for Remote Play", "Check")
     } else {
         match (drv.vigem, drv.hidhide_installed) {
@@ -1035,8 +1045,7 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
         }
         IDC_BTN_REMOTE_PLAY | IDM_TOGGLE_REMOTE_PLAY => {
             // "Turn off" always clears the manual request; auto-pause keeps the mode on while Remote Play runs.
-            let active = shared.status().remote_play_mode_active || shared.remote_play_manual();
-            shared.set_remote_play_manual(!active);
+            shared.set_remote_play_manual(!is_remote_play(&shared.status()));
             shared.request_reconnect(false);
             refresh(hwnd);
         }
@@ -1151,15 +1160,17 @@ unsafe fn show_menu(hwnd: HWND) {
         sub
     };
 
-    let (title, subtitle) = header_text(&st);
-    let status = if st.pad.is_some() { format!("{title}  \u{00B7}  {subtitle}") } else { subtitle };
+    let (title, mut status) = status_text(&st);
+    if matches!(st, RuntimeStatus::Connected(_)) {
+        status = format!("{title}  \u{00B7}  {status}");
+    }
     add(menu, MF_STRING | MF_GRAYED, 0, &status.replace('&', "&&"));
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     add(menu, MF_STRING, IDM_OPEN_GUI as usize, "Open DSX-FOSS");
     SetMenuDefaultItem(menu, IDM_OPEN_GUI as u32, 0);
     add(menu, MF_STRING | grayed(!is_bluetooth(&st)), IDM_DISCONNECT as usize, "Disconnect controller");
     add(menu, MF_STRING, IDM_RECLOAK as usize, "Hide controller again (evict Steam)");
-    add(menu, check(st.remote_play_mode_active || shared.remote_play_manual()), IDM_TOGGLE_REMOTE_PLAY as usize, "PS Remote Play mode");
+    add(menu, check(is_remote_play(&st)), IDM_TOGGLE_REMOTE_PLAY as usize, "PS Remote Play mode");
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     let emulation = submenu(&mut EMULATION.iter().map(|(t, l)| (cfg.emulation_target == *t, *l)), IDM_MODE_BASE);
     add(menu, MF_POPUP, emulation as usize, "Emulate as");

@@ -32,6 +32,7 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
 const SLOT_HOLD_GRACE: Duration = Duration::from_millis(2500);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const REMOTE_PLAY_POLL: Duration = Duration::from_millis(500);
+const WAITING: &str = "Waiting for DualSense controller...";
 /// Longest single wait on the HID read, bounding the reaction time to shutdown and settings changes.
 const READ_WAIT: Duration = Duration::from_millis(100);
 /// A connected DualSense streams at ~250 Hz; this much silence means it was switched off.
@@ -125,27 +126,20 @@ pub struct PadInfo {
     pub edge: bool,
     pub transport: TransportType,
     pub battery: Option<(u8, BatteryStatus)>,
+    /// The virtual pad that games see, and its XInput slot if it has one.
+    pub target: EmulationTarget,
+    pub slot: Option<u32>,
+    /// HidHide hides it from other apps.
+    pub hidden: bool,
 }
 
+/// What the worker is doing.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RuntimeStatus {
-    pub pad: Option<PadInfo>,
-    pub hidhide_active: bool,
-    pub vigem_slot: Option<u32>,
-    pub remote_play_mode_active: bool,
-    pub status_text: String,
-}
-
-impl Default for RuntimeStatus {
-    fn default() -> Self {
-        Self {
-            pad: None,
-            hidhide_active: false,
-            vigem_slot: None,
-            remote_play_mode_active: false,
-            status_text: "Waiting for DualSense controller...".into(),
-        }
-    }
+pub enum RuntimeStatus {
+    Connected(PadInfo),
+    /// No controller, and what is missing.
+    Waiting(String),
+    RemotePlay(String),
 }
 
 /// A one-off message for the user, shown as a Windows notification.
@@ -188,7 +182,7 @@ impl SharedControllerState {
             disconnect: AtomicBool::new(false),
             config_gen: AtomicU32::new(0),
             config: Mutex::new(AppConfig::load()),
-            status: Mutex::new(RuntimeStatus::default()),
+            status: Mutex::new(RuntimeStatus::Waiting(WAITING.into())),
             update_info: Mutex::new(UpdateInfo::default()),
             notice: Mutex::new(None),
             wake: Event::new(false).expect("CreateEventW failed"),
@@ -462,16 +456,6 @@ impl Worker {
         self.shared.wake.wait(timeout);
     }
 
-    fn publish(&self, pad: Option<PadInfo>, slot: Option<u32>, rp: bool, text: String) {
-        self.shared.publish_status(RuntimeStatus {
-            pad,
-            hidhide_active: self.cloak.active,
-            vigem_slot: slot,
-            remote_play_mode_active: rp,
-            status_text: text,
-        });
-    }
-
     /// Opens the first live DualSense and makes sure a virtual pad is plugged in for it.
     fn open_controller(&mut self, evict: bool) -> Option<(DiscoveredDualSense, HidDevice)> {
         self.error = None;
@@ -524,9 +508,9 @@ impl Worker {
             (Some(e), _, _) => e.clone(),
             (None, Some(s), _) => format!("Waiting for DualSense (holding Player {} slot)...", s + 1),
             (None, None, Some(_)) => "Waiting for DualSense (holding virtual pad)...".into(),
-            (None, None, None) => "Waiting for DualSense controller...".into(),
+            (None, None, None) => WAITING.into(),
         };
-        self.publish(None, slot, false, text);
+        self.shared.publish_status(RuntimeStatus::Waiting(text));
 
         let timeout = match (&self.error, &self.pad) {
             (Some(_), _) => RETRY_BACKOFF,
@@ -539,7 +523,7 @@ impl Worker {
     fn remote_play_mode(&mut self) {
         self.pad = None;
         self.cloak.release();
-        self.publish(None, None, true, "Pausing ViGEmBus for PS Remote Play...".into());
+        self.shared.publish_status(RuntimeStatus::RemotePlay("Pausing ViGEmBus for PS Remote Play...".into()));
 
         // While something keeps ViGEmBus busy, it can't be paused: keep trying, less and less often.
         let (mut paused, mut tries, mut next_try) = (false, 0u32, Instant::now());
@@ -555,7 +539,7 @@ impl Worker {
                 } else {
                     "Run DSX-FOSS as administrator to use PS Remote Play mode"
                 };
-                self.publish(None, None, true, text.into());
+                self.shared.publish_status(RuntimeStatus::RemotePlay(text.into()));
                 if !paused && tries == 1 {
                     self.shared.post_notice("PS Remote Play mode isn't on yet", format!("{text}."), true);
                 }
@@ -564,7 +548,7 @@ impl Worker {
             self.refresh_config();
         }
 
-        self.publish(None, None, false, "Resuming PC mode (re-enabling ViGEmBus)...".into());
+        self.shared.publish_status(RuntimeStatus::Waiting("Resuming PC mode (re-enabling ViGEmBus)...".into()));
         remote_play::resume();
         crate::tray::notify_drivers_changed();
         self.disconnected_since = None;
@@ -592,11 +576,17 @@ impl Worker {
             right_trigger: self.cfg.trigger_preset,
             ..Default::default()
         };
-        let mut slot = pad.get_xinput_user_index();
-        if let Some(s) = slot {
+        let mut info = PadInfo {
+            edge: dev.is_edge,
+            transport,
+            battery: None,
+            target: pad.target_type(),
+            slot: pad.get_xinput_user_index(),
+            hidden: self.cloak.active,
+        };
+        if let Some(s) = info.slot {
             output.player_leds = player_leds_for_slot(s);
         }
-        let mut info = PadInfo { edge: dev.is_edge, transport, battery: None };
         // What the game asked for, before the user's rumble / lightbar settings are applied.
         let mut game_rumble = (0u8, 0u8);
         let mut game_rgb = None;
@@ -717,13 +707,14 @@ impl Worker {
 
             if now >= next_status {
                 next_status = now + STATUS_INTERVAL;
-                let current = pad.get_xinput_user_index();
-                if current != slot {
-                    slot = current;
+                let slot = pad.get_xinput_user_index();
+                if slot != info.slot {
+                    info.slot = slot;
                     output.player_leds = slot.map_or(DualSenseOutputState::default().player_leds, player_leds_for_slot);
                     dirty = true;
                 }
-                self.publish(Some(info), slot, false, connected_text(&info, slot, self.cloak.active));
+                info.hidden = self.cloak.active;
+                self.shared.publish_status(RuntimeStatus::Connected(info));
             }
 
             if now >= next_rp_check {
@@ -814,23 +805,6 @@ fn apply_feedback(
     }
     (out.left_rumble, out.right_rumble, (out.lightbar_r, out.lightbar_g, out.lightbar_b)) = next;
     true
-}
-
-fn connected_text(pad: &PadInfo, slot: Option<u32>, cloaked: bool) -> String {
-    let model = if pad.edge { "DualSense Edge" } else { "DualSense" };
-    let link = match pad.transport {
-        TransportType::Usb => "USB",
-        TransportType::Bluetooth => "Bluetooth",
-    };
-    let cloak = if cloaked { "Cloaked" } else { "Uncloaked" };
-    let target = slot.map_or_else(|| "DS4".to_string(), |s| format!("P{}", s + 1));
-    let power = match pad.battery {
-        Some((_, BatteryStatus::Full)) => " - Full".to_string(),
-        Some((pct, BatteryStatus::Charging)) => format!(" - {pct}% (charging)"),
-        Some((pct, _)) => format!(" - {pct}%"),
-        None => String::new(),
-    };
-    format!("{model} ({link}) [{cloak} -> {target}]{power}")
 }
 
 // ---------------------------------------------------------------------------------------------
