@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::Controls::{
     CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT, NMCUSTOMDRAW, NM_CUSTOMDRAW,
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -100,6 +100,8 @@ struct Ui {
     style: Cell<Style>,
     motion: [Cell<Option<Motion>>; CONTROLS.len()],
     connected: Cell<bool>,
+    /// The control that had the keyboard focus when the window was last active.
+    focus: Cell<HWND>,
     /// The window procedure of standard labels.
     static_proc: Cell<isize>,
     icon_small: Cell<HICON>,
@@ -121,6 +123,7 @@ thread_local! {
             style: Cell::new(Style { pal: Palette::LIGHT, fonts: Fonts::NONE, dpi: 96 }),
             motion: [const { Cell::new(None) }; CONTROLS.len()],
             connected: Cell::new(false),
+            focus: Cell::new(ptr::null_mut()),
             static_proc: Cell::new(0),
             icon_small: Cell::new(ptr::null_mut()),
             icon_big: Cell::new(ptr::null_mut()),
@@ -311,6 +314,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_JOB_DONE => {
             on_job_done(hwnd, wparam as u8, *Box::from_raw(lparam as *mut Job));
+            0
+        }
+        // Like in a dialog, the control that had the keyboard focus gets it back together with the window.
+        WM_ACTIVATE if wparam & 0xFFFF == WA_INACTIVE as usize => {
+            UI.with(|ui| ui.focus.set(GetFocus()));
+            0
+        }
+        WM_SETFOCUS => {
+            let last = UI.with(|ui| ui.focus.get());
+            if !last.is_null() {
+                SetFocus(last);
+            }
             0
         }
         // With "Minimize and close to tray" on, minimizing hides the window instead of leaving a
@@ -542,20 +557,21 @@ unsafe fn draw_control(ctrl: HWND, hdc: HDC, rc: &RECT, item_state: u32) {
         Kind::Toggle(_) => SendMessageW(ctrl, BM_GETCHECK, 0, 0) != 0,
         _ => false,
     };
-    let suggested = match id {
+    // While its job runs, a button only looks disabled, so that it keeps the keyboard focus.
+    let (busy, suggested) = UI.with(|ui| match id {
         IDC_BTN_DRIVERS => {
-            let done = UI.with(|ui| ui.drivers.get().all_ready() || ui.restart_needed.get());
-            !done && !is_remote_play(&shared().status())
+            let done = ui.drivers.get().all_ready() || ui.restart_needed.get();
+            (JOB_DRIVERS, !done && !is_remote_play(&shared().status()))
         }
-        IDC_BTN_UPDATE => shared().update_info().update_available,
-        _ => false,
-    };
+        IDC_BTN_UPDATE => (JOB_UPDATE, shared().update_info().update_available),
+        _ => (0, false),
+    });
     let is = |flag: u32| item_state & flag != 0;
     let mut text = [0u16; 512];
     let len = GetWindowTextW(ctrl, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
     let state = State {
         text: &text[..len],
-        enabled: IsWindowEnabled(ctrl) != 0,
+        enabled: IsWindowEnabled(ctrl) != 0 && UI.with(|ui| ui.jobs.get()) & busy == 0,
         // Only after keyboard use, like every native control (UISF_HIDEFOCUS = 1).
         focus: is(CDIS_FOCUS) && SendMessageW(ctrl, WM_QUERYUISTATE, 0, 0) & 1 == 0,
         suggested,
@@ -656,9 +672,13 @@ unsafe fn is_checked(hwnd: HWND, id: i32) -> bool {
     SendMessageW(GetDlgItem(hwnd, id), BM_GETCHECK, 0, 0) != 0
 }
 
+/// Enables or disables a control. If it has the keyboard focus, that moves on: Tab wouldn't work from there.
 unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
     let h = GetDlgItem(hwnd, id);
     if (IsWindowEnabled(h) != 0) != on {
+        if !on && GetFocus() == h {
+            SetFocus(GetNextDlgTabItem(hwnd, h, 0));
+        }
         EnableWindow(h, on as i32);
     }
 }
@@ -788,7 +808,6 @@ unsafe fn refresh(hwnd: HWND) {
     };
     set_text(hwnd, IDC_LBL_VERSION, &version);
     set_text(hwnd, IDC_BTN_UPDATE, button);
-    enable(hwnd, IDC_BTN_UPDATE, jobs & JOB_UPDATE == 0);
 }
 
 unsafe fn on_command(hwnd: HWND, id: i32) {
@@ -803,8 +822,8 @@ unsafe fn on_command(hwnd: HWND, id: i32) {
                 ui.drivers.set(health);
                 ui.drivers_checked.set(true);
             });
-            if !health.all_ready() && start_job(hwnd, JOB_DRIVERS, || Job::Drivers(install_missing_drivers())) {
-                EnableWindow(GetDlgItem(hwnd, IDC_BTN_DRIVERS), 0);
+            if !health.all_ready() {
+                start_job(hwnd, JOB_DRIVERS, || Job::Drivers(install_missing_drivers()));
             }
             refresh(hwnd);
         }
@@ -910,7 +929,6 @@ unsafe fn on_job_done(hwnd: HWND, bit: u8, job: Job) {
                 ui.restart_needed.set(result == Ok(true));
             });
             shared.notify_devices_changed();
-            EnableWindow(GetDlgItem(hwnd, IDC_BTN_DRIVERS), 1);
             refresh(hwnd);
             if let Err(text) = result {
                 show_error(hwnd, &text);
