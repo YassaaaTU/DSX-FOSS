@@ -41,7 +41,7 @@ impl DriverHealth {
     }
 }
 
-/// The `drivers\` directory next to `dsx-foss.exe` (offline bundle and download cache).
+/// The `drivers\` directory next to `dsx-foss.exe`, for installers on a PC without internet.
 pub fn offline_drivers_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -52,9 +52,9 @@ pub fn offline_drivers_dir() -> PathBuf {
 
 /// Enables or installs whatever is missing. Returns whether Windows has to restart to finish that.
 ///
-/// Installers already in `drivers\` are used first (`ViGEmBus*.exe` / `HidHide*.exe`, newest name wins).
-/// Otherwise the official one is downloaded there, so that later offline installs work. Either way it runs
-/// only if it's validly signed by Nefarius.
+/// Installers that the user put in `drivers\` are used first (`ViGEmBus*.exe` / `HidHide*.exe`, newest name
+/// wins). Otherwise the official one is downloaded there and deleted after the installation. Either way it
+/// runs only if it's validly signed by Nefarius.
 pub fn install_missing_drivers() -> Result<bool, String> {
     let health = DriverHealth::check();
     if health.vigem == BusState::Disabled {
@@ -63,12 +63,16 @@ pub fn install_missing_drivers() -> Result<bool, String> {
     let dir = offline_drivers_dir();
     let mut restart = false;
     for (missing, driver) in [(health.vigem == BusState::Missing, &VIGEMBUS), (!health.hidhide_installed, &HIDHIDE)] {
-        if missing {
-            let installer = match find_offline_installer(&dir, driver.prefix) {
-                Some(path) => path,
-                None => download(driver.url, &dir)?,
-            };
+        if !missing {
+            continue;
+        }
+        if let Some(installer) = find_offline_installer(&dir, driver.prefix) {
             restart |= run_verified_installer(&installer)?;
+        } else {
+            let installer = download(driver.url, &dir)?;
+            restart |= run_verified_installer(&installer)?;
+            let _ = fs::remove_file(installer);
+            let _ = fs::remove_dir(&dir); // only works if it's empty
         }
     }
     Ok(restart)
