@@ -10,6 +10,7 @@ use crate::remote_play;
 use crate::win::Handle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -45,8 +46,10 @@ pub fn run_watchdog_wait(parent_pid: u32) {
     if !clean_exit {
         let _ = HidHideClient::clear_session_blacklist();
         let _ = HidHideClient::set_active(false);
-        if !remote_play::is_remote_play_running() {
-            remote_play::resume();
+        // Drivers paused for PS Remote Play have to stay off until it closes.
+        while remote_play::is_remote_play_running() {
+            std::thread::sleep(Duration::from_secs(2));
         }
+        remote_play::resume();
     }
 }
