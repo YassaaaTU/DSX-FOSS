@@ -127,11 +127,10 @@ pub fn ps_quote(s: &str) -> String {
 /// Verifies the installer is Nefarius-signed and untampered, then runs it elevated and waits.
 /// Returns whether a reboot is required.
 fn run_verified_installer(installer: &Path) -> Result<bool, String> {
-    // `UnknownError` is accepted because offline PCs cannot reach revocation servers; anything
-    // unsigned, tampered (`HashMismatch`) or chained to an untrusted root is refused.
+    // Only `Valid` counts. A self-made certificate with Nefarius' name on it gives `UnknownError`.
     let script = format!(
         "$p = {path}; $s = Get-AuthenticodeSignature -LiteralPath $p; \
-         if ($s.Status -notin 'Valid','UnknownError' -or $s.SignerCertificate.Subject -notmatch 'Nefarius|glinger') {{ exit 87 }}; \
+         if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Nefarius|glinger') {{ exit 87 }}; \
          $r = Start-Process -FilePath $p -ArgumentList '/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
         path = ps_quote(&installer.to_string_lossy())
     );
