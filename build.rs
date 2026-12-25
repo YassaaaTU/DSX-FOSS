@@ -16,6 +16,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winhttp.dll");
         println!("cargo:rustc-link-lib=delayimp");
+        // Load DLLs from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32). Windows would look next to the program
+        // first, so one planted in the Downloads folder could run in Setup, as administrator.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

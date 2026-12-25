@@ -4,7 +4,7 @@
 //! offline or GitHub is unreachable, nothing happens.
 
 use crate::controller_manager::SharedControllerState;
-use crate::win::wide;
+use crate::win::{system32, wide};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -107,7 +107,7 @@ fn is_repo_slug(s: &str) -> bool {
 /// browser never inherits our administrator token, and no command interpreter ever parses the URL.
 pub fn open_url_in_browser(url: &str) {
     if url.starts_with("https://") && !url.contains(['"', ' ']) {
-        let _ = Command::new("explorer.exe").arg(url).creation_flags(CREATE_NO_WINDOW).spawn();
+        let _ = Command::new(system32(r"..\explorer.exe")).arg(url).creation_flags(CREATE_NO_WINDOW).spawn();
     }
 }
 

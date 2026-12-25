@@ -6,12 +6,9 @@ use crate::hidhide::HidHideClient;
 use crate::remote_play;
 use crate::updater::http_get;
 use crate::vigem::BusState;
-use crate::win::{is_elevated, run_hidden};
+use crate::win::{is_elevated, run_powershell};
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 struct Driver {
     /// Offline installers are matched by this file-name prefix (any version).
@@ -84,7 +81,7 @@ fn enable_vigembus() -> Result<(), String> {
     } else if let Ok(exe) = std::env::current_exe() {
         let exe = ps_quote(&exe.to_string_lossy());
         let script = format!("Start-Process {exe} '--remote-play-off' -Verb RunAs -Wait");
-        run_hidden("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
+        run_powershell(&script);
     }
     if BusState::check() == BusState::Ready {
         Ok(())
@@ -134,13 +131,7 @@ fn run_verified_installer(installer: &Path) -> Result<bool, String> {
          $r = Start-Process -FilePath $p -ArgumentList '/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
         path = ps_quote(&installer.to_string_lossy())
     );
-    let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed to launch driver installer: {e}"))?;
-
-    match status.code() {
+    match run_powershell(&script) {
         Some(0) => Ok(false),
         Some(3010 | 1641) => Ok(true),
         Some(87) => Err(format!(

@@ -12,6 +12,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
 };
@@ -148,16 +149,30 @@ pub fn is_elevated() -> bool {
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
-/// Runs a console tool without flashing a window; `true` if it exited with code 0.
-pub fn run_hidden(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
+/// Path of something in `System32`. By its name alone, Windows would look for a program next to this one
+/// first, and Setup usually runs from the Downloads folder.
+pub fn system32(path: &str) -> PathBuf {
+    let mut dir = [0u16; 260];
+    unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) };
+    PathBuf::from(from_wide(&dir)).join(path)
+}
+
+/// Runs a console tool from `System32` without flashing a window and returns its exit code.
+pub fn run_hidden(program: &str, args: &[&str]) -> Option<i32> {
+    Command::new(system32(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .is_ok_and(|s| s.success())
+        .ok()?
+        .code()
+}
+
+pub fn run_powershell(script: &str) -> Option<i32> {
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    run_hidden(r"WindowsPowerShell\v1.0\powershell.exe", &args)
 }
 
 /// Reads `HKCU\<subkey>\<value>` into `buf` (`flags`: allowed types, e.g. `RRF_RT_REG_SZ`).

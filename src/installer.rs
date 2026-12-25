@@ -5,7 +5,7 @@ use crate::driver_setup::{install_missing_drivers, ps_quote, DriverHealth};
 use crate::hidhide::HidHideClient;
 use crate::updater::CURRENT_VERSION;
 use crate::vigem::BusState;
-use crate::win::{data_dir, from_wide, is_elevated, reg_read_user, run_hidden, wide, Handle};
+use crate::win::{data_dir, from_wide, is_elevated, reg_read_user, run_hidden, run_powershell, system32, wide, Handle};
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -159,7 +159,7 @@ pub fn run_uninstaller(silent: bool) {
     // cmd.exe's own quoting intact.
     let dir = install_dir();
     if dir.join("dsx-foss.exe").exists() {
-        let _ = Command::new("cmd.exe")
+        let _ = Command::new(system32("cmd.exe"))
             .raw_arg(format!("/D /C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
@@ -176,13 +176,13 @@ fn create_shortcuts(target_exe: &Path) {
            $s.Description = 'DSX-FOSS DualSense Controller Manager'; $s.Save() }}",
         exe = ps_quote(&target_exe.to_string_lossy())
     );
-    run_hidden("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
+    run_powershell(&script);
 }
 
 fn remove_shortcuts() {
     let script = "foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) { \
                   Remove-Item -LiteralPath (Join-Path $dir 'DSX-FOSS.lnk') -Force -ErrorAction SilentlyContinue }";
-    run_hidden("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script]);
+    run_powershell(script);
 }
 
 fn register_uninstaller(target_dir: &Path, target_exe: &Path) {
@@ -288,16 +288,11 @@ fn set_run_value(enable: bool) -> Result<(), String> {
 }
 
 fn task_present() -> bool {
-    let file = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\Tasks")
-        .join(APP_NAME);
-    match fs::metadata(&file) {
+    match fs::metadata(system32("Tasks").join(APP_NAME)) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         // The Tasks folder is admin-only; ask the Task Scheduler instead.
-        Err(_) => run_hidden("schtasks.exe", &["/Query", "/TN", APP_NAME]),
+        Err(_) => run_hidden("schtasks.exe", &["/Query", "/TN", APP_NAME]) == Some(0),
     }
 }
 
@@ -347,9 +342,9 @@ fn create_logon_task() -> Result<(), String> {
     bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
     let path = env::temp_dir().join(format!("dsx-foss-task-{}.xml", std::process::id()));
     fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let ok = run_hidden("schtasks.exe", &["/Create", "/TN", APP_NAME, "/XML", &path.to_string_lossy(), "/F"]);
+    let result = run_hidden("schtasks.exe", &["/Create", "/TN", APP_NAME, "/XML", &path.to_string_lossy(), "/F"]);
     let _ = fs::remove_file(&path);
-    if ok {
+    if result == Some(0) {
         Ok(())
     } else {
         Err("Task Scheduler refused the sign-in task.".into())
