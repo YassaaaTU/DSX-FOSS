@@ -58,18 +58,14 @@ fn main() {
     if has("--remote-play-on") || has("--remote-play-off") {
         attach_console();
         if !is_elevated() {
-            eprintln!("Note: run this from an elevated terminal; changing drivers and services needs administrator rights.");
-        }
-        if has("--remote-play-on") {
-            let res = remote_play::suspend_virtual_gamepads_for_remote_play();
-            println!(
-                "PS Remote Play mode ON: stopped_services={:?}, disabled_buses={:?}, reboot_required={}",
-                res.stopped_services, res.disabled_bus_ids, res.reboot_required
-            );
+            eprintln!("Run this from a terminal opened as administrator: it changes drivers and services.");
+        } else if has("--remote-play-off") {
+            remote_play::resume();
+            println!("PS Remote Play mode is off.");
+        } else if remote_play::pause() {
+            println!("PS Remote Play mode is on.");
         } else {
-            let recovered = remote_play::recover_on_startup();
-            remote_play::start_service_quiet("Parsec");
-            println!("PS Remote Play mode OFF: recovered={recovered}, Parsec start requested.");
+            eprintln!("A game or another app is using ViGEmBus. Close it and try again.");
         }
         return;
     }
@@ -105,8 +101,9 @@ fn main() {
     let shared = SharedControllerState::new();
     // Debug builds can run the window alone (`DSX_NO_WORKER=1`), leaving controllers and drivers untouched.
     let ui_only = cfg!(debug_assertions) && std::env::var_os("DSX_NO_WORKER").is_some();
+    // Before the window checks the drivers: switch on what a crash or an older version left off.
     if !ui_only && !remote_play::is_remote_play_running() {
-        remote_play::recover_on_startup();
+        remote_play::resume();
     }
     let worker = (!ui_only).then(|| spawn_controller_worker(shared.clone()));
     updater::spawn_background_update_check(shared.clone());

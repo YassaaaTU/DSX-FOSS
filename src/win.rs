@@ -1,6 +1,7 @@
 //! Small shared Win32 helpers: UTF-16 strings, RAII kernel handles, events, and hidden child processes.
 
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{mem, ptr};
@@ -20,6 +21,13 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
+}
+
+/// `%LOCALAPPDATA%\DSX-FOSS`, created if needed.
+pub fn data_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DSX-FOSS");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
 }
 
 /// Owned kernel handle, closed on drop.

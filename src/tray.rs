@@ -6,12 +6,12 @@
 //! fonts, cards and toggle switches come from [`theme`] and follow the system theme live.
 
 use crate::controller_manager::{Notice, RuntimeStatus, SharedControllerState};
-use crate::driver_setup::{install_missing_drivers, BusState, DriverHealth};
+use crate::driver_setup::{install_missing_drivers, DriverHealth};
 use crate::dualsense::{BatteryStatus, Lightbar, TransportType, TriggerPreset};
 use crate::installer;
 use crate::theme::{self, Fonts, Palette};
 use crate::updater::{check_latest_release_out_of_process, open_url_in_browser, UpdateInfo, CURRENT_VERSION};
-use crate::vigem::EmulationTarget;
+use crate::vigem::{BusState, EmulationTarget};
 use crate::win::wide;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;

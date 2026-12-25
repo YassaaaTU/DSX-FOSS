@@ -1,11 +1,11 @@
 //! Self-contained installer (`--install`, `/S`, or launched as `*Setup*.exe`), uninstaller
 //! (`--uninstall`, registered in Windows "Installed apps") and sign-in autostart.
 
-use crate::controller_manager::AppConfig;
-use crate::driver_setup::{install_missing_drivers, ps_quote, BusState, DriverHealth};
+use crate::driver_setup::{install_missing_drivers, ps_quote, DriverHealth};
 use crate::hidhide::HidHideClient;
 use crate::updater::CURRENT_VERSION;
-use crate::win::{from_wide, is_elevated, reg_read_user, run_hidden, wide, Handle};
+use crate::vigem::BusState;
+use crate::win::{data_dir, from_wide, is_elevated, reg_read_user, run_hidden, wide, Handle};
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -141,7 +141,8 @@ pub fn run_uninstaller(silent: bool) {
     stop_running_instance();
     let _ = set_autostart(false);
 
-    // Leave HidHide as if DSX-FOSS had never been there.
+    // Leave the drivers as if DSX-FOSS had never been there.
+    crate::remote_play::resume();
     if HidHideClient::is_present() {
         let _ = HidHideClient::uncloak_instance_ids(&crate::pnp::known_dualsense_ids());
         let _ = HidHideClient::unwhitelist_self();
@@ -151,7 +152,7 @@ pub fn run_uninstaller(silent: bool) {
 
     remove_shortcuts();
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_SUBKEY).as_ptr()) };
-    if let Some(dir) = AppConfig::dir() {
+    if let Some(dir) = data_dir() {
         let _ = fs::remove_dir_all(dir);
     }
 

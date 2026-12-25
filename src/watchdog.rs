@@ -2,9 +2,11 @@
 //!
 //! If `dsx-foss.exe` crashes or is killed from Task Manager, it cannot uncloak the controller itself.
 //! A tiny companion process blocks (0% CPU) on the parent's process handle and, if the parent ended
-//! abnormally, switches HidHide off so the physical DualSense never stays hidden.
+//! abnormally, switches HidHide off so the physical DualSense never stays hidden, and resumes whatever
+//! was paused for PS Remote Play.
 
 use crate::hidhide::HidHideClient;
+use crate::remote_play;
 use crate::win::Handle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -43,8 +45,8 @@ pub fn run_watchdog_wait(parent_pid: u32) {
     if !clean_exit {
         let _ = HidHideClient::clear_session_blacklist();
         let _ = HidHideClient::set_active(false);
-        if !crate::remote_play::is_remote_play_running() {
-            crate::remote_play::recover_interrupted_session();
+        if !remote_play::is_remote_play_running() {
+            remote_play::resume();
         }
     }
 }

@@ -8,18 +8,14 @@ use std::time::Duration;
 use std::{mem, ptr};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_Status, CM_Get_Device_IDW,
-    CM_Get_Parent, CM_Locate_DevNodeW, CM_Query_And_Remove_SubTreeW, CM_Reenumerate_DevNode,
-    CM_Setup_DevNode, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
+    CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CM_Query_And_Remove_SubTreeW,
+    CM_Reenumerate_DevNode, CM_Setup_DevNode, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceInstanceIdW,
-    SetupDiGetDeviceInterfaceDetailW, SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW,
-    CM_PROB_DISABLED, CM_REMOVE_NO_RESTART, CM_SETUP_DEVNODE_READY, CM_SETUP_DEVNODE_RESET,
-    CR_SUCCESS, DICS_DISABLE, DICS_ENABLE, DICS_FLAG_CONFIGSPECIFIC, DICS_FLAG_GLOBAL,
-    DICS_PROPCHANGE, DIF_PROPERTYCHANGE, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DI_NEEDREBOOT,
-    DI_NEEDRESTART, DN_NEED_RESTART, DN_STARTED, HDEVINFO, SP_CLASSINSTALL_HEADER,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
-    SP_DEVINSTALL_PARAMS_W, SP_PROPCHANGE_PARAMS,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW, CM_REMOVE_NO_RESTART,
+    CM_SETUP_DEVNODE_READY, CM_SETUP_DEVNODE_RESET, CR_SUCCESS, DICS_FLAG_GLOBAL, DICS_PROPCHANGE,
+    DIF_PROPERTYCHANGE, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_CLASSINSTALL_HEADER,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
@@ -297,77 +293,6 @@ fn prop_change(set: &DevInfoSet, dev: &SP_DEVINFO_DATA, state_change: u32, scope
         ) != 0
             && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set.raw(), dev) != 0
     }
-}
-
-fn install_needs_reboot(set: &DevInfoSet, dev: &SP_DEVINFO_DATA) -> bool {
-    let mut params: SP_DEVINSTALL_PARAMS_W = unsafe { mem::zeroed() };
-    params.cbSize = mem::size_of::<SP_DEVINSTALL_PARAMS_W>() as u32;
-    unsafe {
-        SetupDiGetDeviceInstallParamsW(set.raw(), dev, &mut params) != 0
-            && params.Flags & (DI_NEEDRESTART | DI_NEEDREBOOT) != 0
-    }
-}
-
-/// Returns `(is_started, is_disabled, needs_reboot)` for a CfgMgr32 device instance.
-pub fn devnode_state(dev_inst: u32) -> (bool, bool, bool) {
-    let (mut status, mut problem) = (0u32, 0u32);
-    if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev_inst, 0) } != CR_SUCCESS {
-        return (false, false, false);
-    }
-    let disabled = problem == CM_PROB_DISABLED;
-    (status & DN_STARTED != 0 && !disabled, disabled, status & DN_NEED_RESTART != 0)
-}
-
-/// Enables a device node in place via SetupAPI (two-scope `devcon` pattern), falling back to CfgMgr32.
-/// Works even on root-enumerated devices that booted disabled (where `pnputil` reports `Disconnected`).
-pub fn enable_device_node(instance_id: &str) -> bool {
-    if let Some((set, dev)) = open_device_info(instance_id) {
-        prop_change(&set, &dev, DICS_ENABLE, DICS_FLAG_GLOBAL);
-        prop_change(&set, &dev, DICS_ENABLE, DICS_FLAG_CONFIGSPECIFIC);
-        if devnode_state(dev.DevInst).0 {
-            return true;
-        }
-        unsafe {
-            CM_Enable_DevNode(dev.DevInst, 0);
-            CM_Setup_DevNode(dev.DevInst, CM_SETUP_DEVNODE_READY);
-        }
-        return devnode_state(dev.DevInst).0;
-    }
-
-    let mut dev_inst = 0u32;
-    if unsafe { CM_Locate_DevNodeW(&mut dev_inst, wide(instance_id).as_ptr(), 0) } != CR_SUCCESS {
-        return false;
-    }
-    unsafe {
-        CM_Enable_DevNode(dev_inst, 0);
-        CM_Setup_DevNode(dev_inst, CM_SETUP_DEVNODE_READY);
-    }
-    devnode_state(dev_inst).0
-}
-
-/// Disables a device node via SetupAPI, falling back to CfgMgr32.
-/// Returns `(stopped, needs_reboot)`.
-pub fn disable_device_node(instance_id: &str) -> (bool, bool) {
-    if let Some((set, dev)) = open_device_info(instance_id) {
-        prop_change(&set, &dev, DICS_DISABLE, DICS_FLAG_GLOBAL);
-        let (mut started, _, mut reboot) = devnode_state(dev.DevInst);
-        reboot |= install_needs_reboot(&set, &dev);
-        if started && !reboot {
-            unsafe { CM_Disable_DevNode(dev.DevInst, 0) };
-            let (s, _, r) = devnode_state(dev.DevInst);
-            started = s;
-            reboot |= r | install_needs_reboot(&set, &dev);
-        }
-        return (!started, reboot);
-    }
-
-    let mut dev_inst = 0u32;
-    if unsafe { CM_Locate_DevNodeW(&mut dev_inst, wide(instance_id).as_ptr(), 0) } != CR_SUCCESS {
-        return (false, false);
-    }
-    unsafe { CM_Disable_DevNode(dev_inst, 0) };
-    let (started, _, reboot) = devnode_state(dev_inst);
-    (!started, reboot)
 }
 
 /// Restarts a device node in place so Windows tears down every open handle to it.

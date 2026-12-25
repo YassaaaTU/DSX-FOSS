@@ -5,13 +5,12 @@
 use crate::hidhide::HidHideClient;
 use crate::remote_play;
 use crate::updater::http_get;
-use crate::vigem::VirtualController;
-use crate::win::is_elevated;
+use crate::vigem::BusState;
+use crate::win::{is_elevated, run_hidden};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 struct Driver {
@@ -33,13 +32,6 @@ const HIDHIDE: Driver = Driver {
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BusState {
-    Ready,
-    Disabled,
-    Missing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverHealth {
     pub vigem: BusState,
     pub hidhide_installed: bool,
@@ -47,17 +39,7 @@ pub struct DriverHealth {
 
 impl DriverHealth {
     pub fn check() -> Self {
-        let vigem = if VirtualController::is_bus_present() {
-            BusState::Ready
-        } else if remote_play::find_virtual_gamepad_bus_devices()
-            .iter()
-            .any(|d| d.service.eq_ignore_ascii_case("vigembus"))
-        {
-            BusState::Disabled
-        } else {
-            BusState::Missing
-        };
-        Self { vigem, hidhide_installed: HidHideClient::is_present() }
+        Self { vigem: BusState::check(), hidhide_installed: HidHideClient::is_present() }
     }
 
     pub fn all_ready(&self) -> bool {
@@ -74,93 +56,53 @@ pub fn offline_drivers_dir() -> PathBuf {
         .join("drivers")
 }
 
-/// Installs any missing kernel driver (`ViGEmBus` and/or `HidHide`), or re-enables a disabled
-/// `ViGEmBus` device node without re-running its MSI installer.
+/// Enables or installs whatever is missing, and says what it did.
 ///
-/// 1. If `ViGEmBus` is installed but disabled, enables it in place (elevating if needed).
-/// 2. Uses an installer already in `drivers\` (`ViGEmBus*.exe` / `HidHide*.exe`, newest name wins).
-/// 3. Otherwise downloads the official installer into `drivers\`, so later offline installs work.
-/// 4. Verifies its Authenticode signature, then runs it elevated and waits for it.
+/// Installers already in `drivers\` are used first (`ViGEmBus*.exe` / `HidHide*.exe`, newest name wins).
+/// Otherwise the official one is downloaded there, so that later offline installs work. Either way it runs
+/// only if it's validly signed by Nefarius.
 pub fn install_missing_drivers() -> Result<String, String> {
     let health = DriverHealth::check();
-    if health.all_ready() {
-        return Ok("Both ViGEmBus and HidHide drivers are already installed and active!".into());
-    }
+    let mut done = Vec::new();
+    let mut restart = false;
 
-    let mut actions = Vec::new();
-    let mut vigem_ready = health.vigem == BusState::Ready;
     if health.vigem == BusState::Disabled {
-        remote_play::ensure_vigembus_enabled();
-        if !VirtualController::is_bus_present() && !is_elevated() {
-            let ids: Vec<String> = remote_play::find_virtual_gamepad_bus_devices()
-                .into_iter()
-                .filter(|d| d.service.eq_ignore_ascii_case("vigembus"))
-                .map(|d| format!("'{}'", d.instance_id.replace('\'', "''")))
-                .collect();
-            if !ids.is_empty() {
-                enable_elevated(&ids.join(","))?;
-            }
-        }
-        vigem_ready = VirtualController::is_bus_present();
-        if vigem_ready {
-            if health.hidhide_installed {
-                return Ok("Re-enabled the ViGEmBus driver.".into());
-            }
-            actions.push("re-enabled ViGEmBus");
-        }
+        enable_vigembus()?;
+        done.push("ViGEmBus is enabled again".to_string());
     }
-
     let dir = offline_drivers_dir();
-    let _ = fs::create_dir_all(&dir);
-
-    let mut installed = Vec::new();
-    let mut reboot = false;
-    for (missing, driver) in [(!vigem_ready, &VIGEMBUS), (!health.hidhide_installed, &HIDHIDE)] {
-        if !missing {
-            continue;
+    for (missing, driver) in [(health.vigem == BusState::Missing, &VIGEMBUS), (!health.hidhide_installed, &HIDHIDE)] {
+        if missing {
+            let installer = match find_offline_installer(&dir, driver.prefix) {
+                Some(path) => path,
+                None => download(driver.url, &dir)?,
+            };
+            restart |= run_verified_installer(&installer)?;
+            done.push(format!("{} is installed", driver.name));
         }
-        let installer = match find_offline_installer(&dir, driver.prefix) {
-            Some(path) => path,
-            None => download(driver.url, &dir)?,
-        };
-        reboot |= run_verified_installer(&installer)?;
-        installed.push(driver.name);
     }
 
-    if !installed.is_empty() {
-        actions.push(if installed.len() == 1 {
-            if !vigem_ready { "installed ViGEmBus v1.22.0" } else { "installed HidHide v1.5.230" }
-        } else {
-            "installed ViGEmBus v1.22.0 & HidHide v1.5.230"
-        });
-    }
-
-    Ok(format!(
-        "Successfully {}.{}",
-        actions.join(" and "),
-        if reboot { " Please reboot to finish setting up the drivers." } else { "" }
-    ))
+    Ok(match (done.is_empty(), restart) {
+        (true, _) => "Both drivers, ViGEmBus and HidHide, are installed and working.".into(),
+        (false, false) => format!("{}.", done.join(" and ")),
+        (false, true) => format!("{}. Restart Windows to finish.", done.join(" and ")),
+    })
 }
 
-fn enable_elevated(instance_id_list: &str) -> Result<(), String> {
-    let inner = format!("Enable-PnpDevice -InstanceId {instance_id_list} -Confirm:$false");
-    let script = format!(
-        "$r = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-Command',{} -Verb RunAs -Wait -PassThru; exit $r.ExitCode",
-        ps_quote(&inner)
-    );
-    let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed to enable ViGEmBus: {e}"))?;
-    if !status.success() {
-        return Err("Could not enable ViGEmBus. Was the UAC prompt declined?".into());
+/// Enables ViGEmBus, through an elevated copy of this program if necessary.
+fn enable_vigembus() -> Result<(), String> {
+    if is_elevated() {
+        remote_play::resume();
+    } else if let Ok(exe) = std::env::current_exe() {
+        let exe = ps_quote(&exe.to_string_lossy());
+        let script = format!("Start-Process {exe} '--remote-play-off' -Verb RunAs -Wait");
+        run_hidden("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
     }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while !VirtualController::is_bus_present() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(25));
+    if BusState::check() == BusState::Ready {
+        Ok(())
+    } else {
+        Err("Could not enable ViGEmBus. Was the UAC prompt declined?".into())
     }
-    Ok(())
 }
 
 fn find_offline_installer(dir: &Path, prefix: &str) -> Option<PathBuf> {
@@ -181,6 +123,7 @@ fn download(url: &str, dir: &Path) -> Result<PathBuf, String> {
     let dest = dir.join(name);
     let offline_hint = || format!("Could not download {name} (offline? place the installer in '{}')", dir.display());
     let bytes = http_get(url, 64 << 20).map_err(|e| format!("{}: {e}", offline_hint()))?;
+    let _ = fs::create_dir_all(dir);
     let part = dest.with_extension("part");
     fs::write(&part, bytes)
         .and_then(|_| fs::rename(&part, &dest))

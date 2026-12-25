@@ -4,13 +4,17 @@
 
 use crate::dualsense::DualSenseState;
 use crate::pnp::DevInfoSet;
-use crate::win::{wide, Event, Handle};
+use crate::win::{from_wide, wide, Event, Handle};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use std::{mem, ptr};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{DIGCF_DEVICEINTERFACE, DIGCF_PRESENT};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_Status, SetupDiGetDeviceRegistryPropertyW,
+    CM_DISABLE_UI_NOT_OK, CM_PROB_DISABLED, CONFIGFLAG_DISABLED, CR_SUCCESS, DIGCF_ALLCLASSES,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DN_STARTED, SPDRP_CONFIGFLAGS, SPDRP_SERVICE,
+};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ,
     GENERIC_WRITE,
@@ -49,6 +53,113 @@ pub const TARGET_TYPE_DUALSHOCK4_WIRED: i32 = 2;
 pub enum EmulationTarget {
     Xbox360,
     DualShock4,
+}
+
+/// Whether virtual controllers can be plugged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusState {
+    Ready,
+    Disabled,
+    Missing,
+}
+
+impl BusState {
+    pub fn check() -> Self {
+        let disabled = |bus: &BusNode| {
+            bus.is_vigembus && matches!(bus.state, NodeState::Paused | NodeState::Disabled)
+        };
+        if VirtualController::is_bus_present() {
+            Self::Ready
+        } else if BusNode::all().iter().any(disabled) {
+            Self::Disabled
+        } else {
+            Self::Missing
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeState {
+    Running,
+    /// Disabled by [`BusNode::pause`], at most until Windows restarts.
+    Paused,
+    /// Disabled for good, for example in Device Manager.
+    Disabled,
+    /// Not running for another reason, such as a driver that couldn't load.
+    Failed,
+}
+
+/// Device node of a virtual gamepad bus: `ViGEmBus` or its successor ViGEm G2 (`nssvpd`).
+#[derive(Debug)]
+pub struct BusNode {
+    node: u32,
+    pub is_vigembus: bool,
+    pub state: NodeState,
+}
+
+impl BusNode {
+    /// Every installed bus. Both drivers are root-enumerated, so only `ROOT\...` nodes are searched
+    /// instead of every device ever installed on the PC.
+    pub fn all() -> Vec<Self> {
+        let Some(set) = DevInfoSet::new(None, Some("ROOT"), DIGCF_ALLCLASSES) else {
+            return Vec::new();
+        };
+        set.devices()
+            .filter_map(|dev| {
+                let property = |id: u32, buf: *mut u8, len: usize| unsafe {
+                    SetupDiGetDeviceRegistryPropertyW(set.raw(), &dev, id, ptr::null_mut(), buf, len as u32, ptr::null_mut())
+                };
+                let mut service = [0u16; 32];
+                if property(SPDRP_SERVICE, service.as_mut_ptr().cast(), mem::size_of_val(&service)) == 0 {
+                    return None;
+                }
+                let service = from_wide(&service);
+                let is_vigembus = service.eq_ignore_ascii_case("vigembus");
+                if !is_vigembus && !service.eq_ignore_ascii_case("nssvpd") {
+                    return None;
+                }
+                // Fails for what an uninstalled driver left behind.
+                let (mut status, mut problem) = (0, 0);
+                if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev.DevInst, 0) } != CR_SUCCESS {
+                    return None;
+                }
+                let mut flags = 0u32; // stays 0 if the property was never set
+                property(SPDRP_CONFIGFLAGS, (&mut flags as *mut u32).cast(), mem::size_of::<u32>());
+                let state = if status & DN_STARTED != 0 {
+                    NodeState::Running
+                } else if problem != CM_PROB_DISABLED {
+                    NodeState::Failed
+                } else if flags & CONFIGFLAG_DISABLED != 0 {
+                    NodeState::Disabled
+                } else {
+                    NodeState::Paused
+                };
+                Some(Self { node: dev.DevInst, is_vigembus, state })
+            })
+            .collect()
+    }
+
+    /// Stops the driver until [`BusNode::enable`] or the next Windows start.
+    ///
+    /// While an app has the bus or one of its pads open, Windows refuses this and nothing changes. A
+    /// permanent disable (`CM_DISABLE_PERSIST`, pnputil, `DICS_DISABLE`) would be saved regardless and
+    /// switch the driver off at the next start.
+    pub fn pause(&self) -> bool {
+        // Games get a second to notice that our pad is gone and let go of it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while unsafe { CM_Disable_DevNode(self.node, CM_DISABLE_UI_NOT_OK) } != CR_SUCCESS {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// Starts the driver again, no matter how it was disabled.
+    pub fn enable(&self) -> bool {
+        unsafe { CM_Enable_DevNode(self.node, 0) == CR_SUCCESS }
+    }
 }
 
 // XUSB Button Bitmasks
@@ -811,6 +922,12 @@ mod tests {
         assert_eq!(mem::size_of::<DS4ReportEx>(), 63);
         assert_eq!(mem::size_of::<DS4SubmitReportEx>(), 71);
         assert_eq!(mem::size_of::<VigemPluginTarget>(), 16);
+    }
+
+    #[test]
+    fn test_bus_state_matches_the_device_nodes() {
+        let running = BusNode::all().iter().any(|bus| bus.is_vigembus && bus.state == NodeState::Running);
+        assert_eq!(running, BusState::check() == BusState::Ready);
     }
 
     #[test]

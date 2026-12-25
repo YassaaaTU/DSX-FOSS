@@ -4,7 +4,6 @@
 //! One thread, fully event-driven: it blocks on the HID read while a controller streams, or on a wake
 //! event (device change, settings change, tray command) while idle. It never busy-waits.
 
-use crate::driver_setup::{BusState, DriverHealth};
 use crate::dualsense::{
     player_leds_for_slot, BatteryStatus, DualSenseOutputState, DualSenseState, Lightbar, TransportType,
     TriggerPreset,
@@ -13,10 +12,9 @@ use crate::hidhide::HidHideClient;
 use crate::pnp::{self, DiscoveredDualSense, HidDevice};
 use crate::remote_play;
 use crate::updater::{UpdateInfo, DEFAULT_GITHUB_REPO};
-use crate::vigem::{EmulationTarget, VirtualController};
-use crate::win::Event;
+use crate::vigem::{BusState, EmulationTarget, VirtualController};
+use crate::win::{data_dir, is_elevated, Event};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -92,14 +90,9 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// `%LOCALAPPDATA%\DSX-FOSS`
-    pub fn dir() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("DSX-FOSS"))
-    }
-
     /// Loads `config.json`; missing fields take their defaults, an unreadable file gives defaults.
     pub fn load() -> Self {
-        Self::dir()
+        data_dir()
             .and_then(|dir| fs::read(dir.join("config.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .unwrap_or_default()
@@ -115,8 +108,7 @@ impl AppConfig {
 
     /// Write-then-rename, so a crash or power loss mid-save never leaves a truncated file.
     pub fn save(&self) -> io::Result<()> {
-        let dir = Self::dir().ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?;
-        fs::create_dir_all(&dir)?;
+        let dir = data_dir().ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?;
         let tmp = dir.join("config.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         fs::rename(&tmp, dir.join("config.json"))
@@ -409,15 +401,6 @@ impl Worker {
     fn run(mut self) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 
-        // Recover from a crash or power loss that happened while PS Remote Play mode had the bus disabled.
-        if !self.shared.remote_play_manual()
-            && !remote_play::is_remote_play_running()
-            && !VirtualController::is_bus_present()
-            && remote_play::recover_on_startup()
-        {
-            crate::tray::notify_drivers_changed();
-        }
-
         while self.shared.is_running() {
             self.refresh_config();
             if self.remote_play_wanted() {
@@ -496,17 +479,14 @@ impl Worker {
         if candidates.is_empty() {
             return None;
         }
-        if self.pad.is_none() && !VirtualController::is_bus_present() {
-            if !self.remote_play_wanted() && remote_play::ensure_vigembus_enabled() {
-                crate::tray::notify_drivers_changed();
-            }
-            if !VirtualController::is_bus_present() {
-                self.error = Some(match DriverHealth::check().vigem {
-                    BusState::Disabled => "ViGEmBus driver is disabled - click 'Enable' under Tools",
-                    BusState::Missing => "ViGEmBus driver missing - click 'Install' under Tools",
-                    BusState::Ready => "ViGEmBus driver not ready",
-                }
-                .into());
+        if self.pad.is_none() {
+            let problem = match BusState::check() {
+                BusState::Ready => None,
+                BusState::Disabled => Some("ViGEmBus is disabled - click 'Enable' under Tools"),
+                BusState::Missing => Some("ViGEmBus driver missing - click 'Install' under Tools"),
+            };
+            if problem.is_some() {
+                self.error = problem.map(String::from);
                 return None;
             }
         }
@@ -561,24 +541,31 @@ impl Worker {
         self.cloak.release();
         self.publish(None, None, true, "Pausing ViGEmBus for PS Remote Play...".into());
 
-        let suspension = remote_play::suspend_virtual_gamepads_for_remote_play();
-        let text = if suspension.reboot_required {
-            "PS Remote Play mode: reboot once (Windows still holds ViGEmBus)"
-        } else {
-            "PS Remote Play mode active (ViGEmBus paused, DualSense free)"
-        };
-        self.publish(None, None, true, text.into());
-
-        while self.shared.is_running() {
+        // While something keeps ViGEmBus busy, it can't be paused: keep trying, less and less often.
+        let (mut paused, mut tries, mut next_try) = (false, 0u32, Instant::now());
+        while self.shared.is_running() && self.remote_play_wanted() {
+            if !paused && Instant::now() >= next_try {
+                paused = remote_play::pause();
+                tries += 1;
+                next_try = Instant::now() + Duration::from_secs(1 << tries.min(5));
+                let text = if paused {
+                    "PS Remote Play mode active (ViGEmBus paused, DualSense free)"
+                } else if is_elevated() {
+                    "Close open games and apps like DS4Windows: they keep ViGEmBus busy"
+                } else {
+                    "Run DSX-FOSS as administrator to use PS Remote Play mode"
+                };
+                self.publish(None, None, true, text.into());
+                if !paused && tries == 1 {
+                    self.shared.post_notice("PS Remote Play mode isn't on yet", format!("{text}."), true);
+                }
+            }
             self.wait(REMOTE_PLAY_POLL);
             self.refresh_config();
-            if !self.remote_play_wanted() {
-                break;
-            }
         }
 
         self.publish(None, None, false, "Resuming PC mode (re-enabling ViGEmBus)...".into());
-        remote_play::restore_virtual_gamepads(&suspension);
+        remote_play::resume();
         crate::tray::notify_drivers_changed();
         self.disconnected_since = None;
     }
