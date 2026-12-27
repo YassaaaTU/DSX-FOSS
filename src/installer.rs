@@ -89,12 +89,12 @@ fn dialog(heading: &str, text: &str, kind: Kind) -> bool {
 }
 
 /// Starts the bar of a progress dialog, and presses its (until then disabled) Close button when `done` is set.
-unsafe extern "system" fn progress_proc(hwnd: HWND, msg: i32, _: WPARAM, _: LPARAM, done: isize) -> i32 {
+unsafe extern "system" fn progress_proc(hwnd: HWND, msg: u32, _: WPARAM, _: LPARAM, done: isize) -> i32 {
     let send = |msg: i32, wparam: usize, lparam: isize| unsafe { SendMessageW(hwnd, msg as u32, wparam, lparam) };
-    if msg == TDN_CREATED {
+    if msg as i32 == TDN_CREATED {
         send(TDM_SET_PROGRESS_BAR_MARQUEE, 1, 0);
         send(TDM_ENABLE_BUTTON, IDCLOSE as usize, 0);
-    } else if msg == TDN_TIMER && unsafe { &*(done as *const AtomicBool) }.load(Relaxed) {
+    } else if msg as i32 == TDN_TIMER && unsafe { &*(done as *const AtomicBool) }.load(Relaxed) {
         send(TDM_ENABLE_BUTTON, IDCLOSE as usize, 1);
         send(TDM_CLICK_BUTTON, IDCLOSE as usize, 0);
     }
