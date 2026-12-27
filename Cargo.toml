@@ -1,6 +1,6 @@
 [package]
 name = "dsx-foss"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["Yasir Jumaah (YassaaaTU)"]
 description = "Clean-room open-source DualSense controller mapper and virtual gamepad emulator for Windows 10 & 11"

@@ -55,7 +55,7 @@ DSX-FOSS takes care of all four.
 
 Get the files from the [latest release](https://github.com/YassaaaTU/DSX-FOSS/releases/latest):
 
-- **Setup (recommended):** Run `DSX-FOSS-v1.0.0-Setup.exe`. It installs DSX-FOSS in `C:\Program Files`, adds shortcuts and an entry in Windows' *Installed apps*, and installs the two drivers it needs if they're missing: [ViGEmBus](https://github.com/nefarius/ViGEmBus) and [HidHide](https://github.com/nefarius/HidHide).
+- **Setup (recommended):** Run `DSX-FOSS-v1.0.1-Setup.exe`. It installs DSX-FOSS in `C:\Program Files`, adds shortcuts and an entry in Windows' *Installed apps*, and installs the two drivers it needs if they're missing: [ViGEmBus](https://github.com/nefarius/ViGEmBus) and [HidHide](https://github.com/nefarius/HidHide).
 - **Portable:** Put `dsx-foss.exe` in any folder and run it. If a driver is missing, the window offers to install it.
 - **On a PC without internet:** Put the official driver installers (`ViGEmBus*.exe` and `HidHide*.exe`) in a folder named `drivers` next to Setup or `dsx-foss.exe`. They're used instead of a download.
 
@@ -67,7 +67,7 @@ DSX-FOSS isn't code-signed, so Windows SmartScreen may warn about a new release.
 
 - **Built in public:** GitHub Actions builds every release from its tag with [`release.yml`](.github/workflows/release.yml) and attaches checksums and a signed proof of origin. With the [GitHub CLI](https://cli.github.com/), you can check that a file really comes from this repository:
   ```powershell
-  gh attestation verify DSX-FOSS-v1.0.0-Setup.exe --repo YassaaaTU/DSX-FOSS
+  gh attestation verify DSX-FOSS-v1.0.1-Setup.exe --repo YassaaaTU/DSX-FOSS
   ```
 - **Drivers:** Driver installers run only if they carry a valid signature from their maker, Nefarius.
 - **Administrator rights:** DSX-FOSS asks for them because it can't restart a controller or pause a driver without them. Setup puts it where no other program can replace it without those rights; a portable copy doesn't have that protection.
@@ -102,7 +102,7 @@ Setup is the same program under another name. To share a build of your own, keep
 
 ```powershell
 cargo build --release --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$env:USERPROFILE=~']"
-Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v1.0.0-Setup.exe
+Copy-Item target\release\dsx-foss.exe target\release\DSX-FOSS-v1.0.1-Setup.exe
 ```
 
 ---
