@@ -5,7 +5,7 @@
 [![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/YassaaaTU/DSX-FOSS/releases/latest)
 [![Language: Pure Rust](https://img.shields.io/badge/Built%20With-Pure%20Rust-DEA584)](Cargo.toml)
 
-**DSX-FOSS** lets you play PC games with a Sony **DualSense** or **DualSense Edge**. It turns the controller into a virtual Xbox 360 or DualShock 4 controller and hides the real one, so that games see exactly one. It's a single native program of ~580 KB that needs ~3 MB of memory in the tray, and it works without Steam, an account or an internet connection.
+**DSX-FOSS** lets you play PC games with a Sony **DualSense** or **DualSense Edge** (Edge was not tested, I only have the normal DualSense controller). It turns the controller into a virtual Xbox 360 or DualShock 4 controller and hides the real one, so that games see exactly one. It's a single native program of ~580 KB that needs ~3 MB of memory in the tray, and it works without Steam, an account or an internet connection.
 
 <p align="center">
   <img src="assets/screenshot-dark.png" width="49%" alt="The DSX-FOSS window in dark mode">
@@ -13,6 +13,14 @@
 </p>
 
 ---
+
+>[!WARNING]
+> This project was built with the help of AI agents as a development tool because the Rust language is new to me. I have reviewed and tested the code, but if you find a bug, please report it on GitHub.
+> 
+> If this is not acceptable to you, please consider using [DSX](https://dualsensex.com/) instead as this was inspired by tools like DSX and DS4Windows.
+
+> [!NOTE]
+> This is a free and open-source project. If you find it useful, please consider supporting it by giving it a star on GitHub.
 
 ## Why DSX-FOSS?
 
